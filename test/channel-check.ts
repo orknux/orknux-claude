@@ -9,7 +9,7 @@
  */
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
-import { mkdtempSync, readFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
@@ -22,6 +22,22 @@ const posted: { path: string; body: any; auth: string | null }[] = []
 const mcpCalls: string[] = []
 const paired: any[] = []
 const STATE = mkdtempSync(join(tmpdir(), 'orknux-state-'))
+const FILES = mkdtempSync(join(tmpdir(), 'orknux-files-'))
+const pollUrls: string[] = []
+/** The stub's files, by link: what each answers, and with whose credential it was asked for. */
+const served = new Map<string, { status: number; body?: string; type?: string }>([
+  ['/api/claude/files/report', { status: 200, body: '%PDF-1.4 the report', type: 'application/pdf' }],
+  ['/api/claude/files/report-again', { status: 200, body: 'the second report', type: 'application/pdf' }],
+  ['/api/claude/files/used', { status: 410 }],
+  ['/api/claude/files/older', { status: 404 }],
+])
+const fetchedWith: string[] = []
+// A file downloaded eight days ago, and one yesterday: the first goes when the plugin starts, the second stays.
+mkdirSync(join(FILES, '9'), { recursive: true })
+writeFileSync(join(FILES, '9', 'old.txt'), 'old')
+utimesSync(join(FILES, '9', 'old.txt'), new Date(Date.now() - 8 * 86_400_000), new Date(Date.now() - 8 * 86_400_000))
+writeFileSync(join(FILES, '9', 'recent.txt'), 'recent')
+utimesSync(join(FILES, '9', 'recent.txt'), new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000))
 let failures = 0
 const check = (what: string, ok: boolean, detail = '') => {
   console.log(`${ok ? 'PASS' : 'FAIL'} ${what}${detail ? ' - ' + detail : ''}`)
@@ -63,8 +79,15 @@ const stub = Bun.serve({
       mcpCalls.push(rpc.method)
       return Response.json(result === null ? { jsonrpc: '2.0', id: rpc.id, error: { code: -32601, message: 'no' } } : { jsonrpc: '2.0', id: rpc.id, result })
     }
+    if (url.pathname.startsWith('/api/claude/files/')) {
+      fetchedWith.push(auth!)
+      const file = served.get(url.pathname)
+      if (!file) return new Response(null, { status: 404 })
+      return new Response(file.body ?? null, { status: file.status, headers: file.type ? { 'Content-Type': file.type } : {} })
+    }
     if (url.pathname === '/api/claude/next') {
       polls.push(auth!)
+      pollUrls.push(url.search)
       const next = commands.shift()
       if (next) return Response.json(next)
       await Bun.sleep(100)
@@ -94,6 +117,7 @@ await client.connect(
       // A pairing code, as Orknux shows it: traded for the session's own credential at start.
       ORKNUX_TOKEN: 'k7p-4qx',
       ORKNUX_STATE_DIR: STATE,
+      ORKNUX_FILES_DIR: FILES,
     } as Record<string, string>,
   }),
 )
@@ -129,6 +153,58 @@ commands.push({ id: '1', action: 'message', arguments: { chat_id: '42', chat_tit
 await until(() => notifications.some((n) => n.method === 'notifications/claude/channel' && !isCheck(n)))
 const event = notifications.find((n) => n.method === 'notifications/claude/channel' && !isCheck(n))
 check('a message from Orknux becomes a channel event, with where it came from', event?.params?.content === 'list the files' && event?.params?.meta?.chat_id === '42' && event?.params?.meta?.chat_title === 'Plans' && event?.params?.meta?.workspace_id === '7', JSON.stringify(event))
+const turnFile = join(STATE, 'turn.json')
+await until(() => existsSync(turnFile))
+check('and the activity hook is told which chat waits on this session', (() => { try { return JSON.parse(readFileSync(turnFile, 'utf8')).chat_id === '42' } catch { return false } })())
+
+check('it tells Orknux it takes files, on every poll', pollUrls.length > 0 && pollUrls.every((q) => new URLSearchParams(q).get('capabilities')?.split(',').includes('files')), pollUrls.slice(-1).join())
+check('a file downloaded over a week ago is removed at start, a newer one kept', !existsSync(join(FILES, '9', 'old.txt')) && existsSync(join(FILES, '9', 'recent.txt')))
+
+const messages = () => notifications.filter((n) => n.method === 'notifications/claude/channel' && !isCheck(n))
+const fetchesBefore = fetchedWith.length
+commands.push({
+  id: 'f1',
+  action: 'message',
+  arguments: {
+    chat_id: '42', chat_title: 'Plans', workspace_id: '7', text: 'summarise this',
+    files: [{ name: 'report.pdf', contentType: 'application/pdf', size: 19, url: '/api/claude/files/report' }],
+  },
+})
+await until(() => messages().length === 2)
+const withFile = messages()[1]
+const reportPath = join(FILES, '42', 'report.pdf')
+check('a file a message carries is downloaded into the chat\'s folder', existsSync(reportPath) && readFileSync(reportPath, 'utf8') === '%PDF-1.4 the report', reportPath)
+check('with the plugin\'s own credential', fetchedWith.slice(fetchesBefore).every((a) => a === `Bearer ${TOKEN}`) && fetchedWith.length > fetchesBefore)
+check('and Claude is told its full path, type and size under the text', withFile?.params?.content === `summarise this\n\nAttached: ${reportPath} (application/pdf, 19 B)`, JSON.stringify(withFile?.params?.content))
+check('the files are not passed on as attributes', withFile?.params?.meta?.files === undefined && withFile?.params?.meta?.chat_id === '42')
+
+commands.push({
+  id: 'f2',
+  action: 'message',
+  arguments: {
+    chat_id: '42', text: '',
+    files: [
+      { name: '../../report.pdf', contentType: 'application/pdf', size: 17, url: '/api/claude/files/report-again' },
+      { name: 'gone.txt', contentType: 'text/plain', size: 3, url: '/api/claude/files/used' },
+      { name: 'stray.txt', contentType: 'text/plain', size: 3, url: 'https://elsewhere.invalid/api/claude/files/report' },
+    ],
+  },
+})
+await until(() => messages().length === 3)
+const second = String(messages()[2]?.params?.content ?? '')
+const againPath = join(FILES, '42', 'report (2).pdf')
+check('a name already there is kept, and the new file saved beside it', readFileSync(reportPath, 'utf8') === '%PDF-1.4 the report' && existsSync(againPath) && readFileSync(againPath, 'utf8') === 'the second report', second)
+check('a name cannot climb out of the chat\'s folder', second.includes(`Attached: ${againPath} (application/pdf, 17 B)`), second)
+check('a link used already is said as such, and the message still arrives', second.includes('Not downloaded: gone.txt (text/plain) - its link was used already or ran out'), second)
+check('a link to anywhere but the connected Orknux is never fetched with the credential', second.includes('Not downloaded: stray.txt (text/plain) - its link is not on the Orknux this is connected to'), second)
+
+// An Orknux older than files: it sends no files field, and what it does send arrives as it always did.
+commands.push({ id: 'f3', action: 'message', arguments: { chat_id: '42', text: 'plain words', unknown_field: { nested: true } } })
+await until(() => messages().length === 4)
+check('a message with no files arrives as the text alone', messages()[3]?.params?.content === 'plain words', JSON.stringify(messages()[3]?.params))
+commands.push({ id: 'f4', action: 'message', arguments: { chat_id: '42', text: 'with a file', files: [{ name: 'x.bin', url: '/api/claude/files/older' }] } })
+await until(() => messages().length === 5)
+check('a file whose link the server does not answer is said, not fatal', String(messages()[4]?.params?.content).includes('Not downloaded: x.bin (application/octet-stream) - Orknux answered 404'), String(messages()[4]?.params?.content))
 
 const tools = await client.listTools()
 check('it offers connecting, the workspace tools, the check and a reply tool', tools.tools.map((t) => t.name).sort().join() === 'orknux_call,orknux_connect,orknux_heard,orknux_tools,reply', tools.tools.map((t) => t.name).join())
@@ -143,6 +219,7 @@ const replied = await client.callTool({ name: 'reply', arguments: { chat_id: '42
 const reply = posted.find((p) => p.path === '/api/claude/replies')
 check('the reply tool posts to Orknux, signed with the token', reply?.body?.chat_id === '42' && reply?.body?.text === 'Here they are.' && reply?.auth === `Bearer ${TOKEN}`)
 check('and tells Claude it was sent', JSON.stringify(replied.content).includes('sent') && !replied.isError)
+check('and the chat no longer waits on this session, so the hook stops reporting to it', !existsSync(turnFile))
 const refused = await client.callTool({ name: 'reply', arguments: { chat_id: 'nope', text: 'x' } })
 check('a chat that is not the person\'s is said to Claude as not sent', !!refused.isError, JSON.stringify(refused.content))
 
@@ -158,7 +235,7 @@ commands.push({ id: '2', action: 'permission', arguments: { request_id: 'ABCDE',
 await until(() => notifications.some((n) => n.method === 'notifications/claude/channel/permission'))
 const verdict = notifications.find((n) => n.method === 'notifications/claude/channel/permission')
 check('the answer from Orknux goes back to Claude Code as a verdict', verdict?.params?.request_id === 'abcde' && verdict?.params?.behavior === 'allow', JSON.stringify(verdict))
-check('and never as a message to Claude', notifications.filter((n) => n.method === 'notifications/claude/channel' && !isCheck(n)).length === 1)
+check('and never as a message to Claude', notifications.filter((n) => n.method === 'notifications/claude/channel' && !isCheck(n)).length === 5)
 
 // A pairing link pasted into the session: the running channel moves to it, with no restart.
 const BASE = `http://127.0.0.1:${stub.port}`

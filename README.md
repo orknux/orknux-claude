@@ -132,6 +132,31 @@ Chrome extension and Orknux for Windows use - and pushes each message into the
 session as a `<channel>` event. Claude answers with the `reply` tool, which
 posts to `/api/claude/replies`. Nothing listens on your machine.
 
+Files sent with a message come as one download link each, which works once,
+for half an hour, and only with this plugin's credential. The plugin fetches
+them into a folder per chat - `~/.orknux/claude-files/<chat>/`, or
+`ORKNUX_FILES_DIR` - and tells Claude where each is:
+`Attached: /home/you/.orknux/claude-files/42/report.pdf (application/pdf, 120 KB)`.
+A file is never written over; a second `report.pdf` is saved as
+`report (2).pdf`. Files are removed a week after they arrived, the next time
+the plugin starts. The plugin says it takes files on every poll; an Orknux
+from before that sends text only, and a newer one refuses files only to an
+older plugin.
+
+While a chat waits on the session, the chat shows what Claude Code is doing -
+"Claude Code is running Bash…" - from hooks the plugin brings
+(`hooks/hooks.json`, running `hooks/activity.ts` on PreToolUse, PostToolUse,
+PostToolUseFailure and Stop). Each posts the tool's name and one line of what
+it was asked to do to `/api/claude/activity`, with the plugin's credential;
+Stop ends a wait Claude finished without replying to, rather than leaving it
+to the timeout. They report only from the session that hears the channel (it
+called `orknux_heard` or `reply`; remembered under
+`~/.claude/channels/orknux/sessions/`) and only while a chat waits on it (the
+plugin keeps `turn.json` beside its `.env` from a message to its reply), so a
+session you work in without Orknux sends nothing. A hook never fails a tool
+call: it prints nothing, always exits 0, and gives Orknux a second and a half
+at most.
+
 It also brings two tools, `orknux_tools` and `orknux_call`, which reach the
 workspace's own MCP server (`/mcp/{workspace}`) with your token, through the
 official MCP client - so Claude Code can read and change what a page is about
@@ -153,5 +178,7 @@ test/run.sh
 ```
 
 Runs the plugin the way Claude Code does, spawned over stdio by an MCP client,
-against a stub Orknux, and checks messages, replies, approvals and verdicts.
-The server's half is `ClaudeCodeChatsTest` in orknux-server.
+against a stub Orknux, and checks messages, replies, approvals and verdicts;
+then runs the activity hook as Claude Code runs a hook, a command with its JSON
+on stdin (`test/hook-check.ts`). The server's half is `ClaudeCodeChatsTest` in
+orknux-server.

@@ -18861,16 +18861,37 @@ class StreamableHTTPClientTransport {
   }
 }
 // server.ts
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { homedir, hostname as hostname2 } from "os";
-import { join } from "path";
-var VERSION = "1.0.5";
+import { extname, join } from "path";
+var VERSION = "1.2.0";
+var CAPABILITIES = "files";
+var FILES_KEPT_MS = 7 * 24 * 3600 * 1000;
 var WAIT_SECONDS = 25;
 var RETRY_MS = 3000;
 var CHECK_FIRST_MS = 2000;
 var CHECK_EVERY_MS = 60000;
 var STATE_DIR = process.env.ORKNUX_STATE_DIR ?? join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"), "channels", "orknux");
 var ENV_FILE = join(STATE_DIR, ".env");
+var FILES_DIR = process.env.ORKNUX_FILES_DIR ?? join(homedir(), ".orknux", "claude-files");
+var TURN_FILE = join(STATE_DIR, "turn.json");
+function turnOpened(chat) {
+  try {
+    mkdirSync(STATE_DIR, { recursive: true });
+    writeFileSync(TURN_FILE, JSON.stringify({ chat_id: chat, at: Date.now() }));
+  } catch (failed) {
+    log("where the activity hook reports could not be written:", failed);
+  }
+}
+function turnAnswered(chat) {
+  try {
+    if (!existsSync(TURN_FILE))
+      return;
+    const open = JSON.parse(readFileSync(TURN_FILE, "utf8"));
+    if (String(open.chat_id ?? "") === chat)
+      unlinkSync(TURN_FILE);
+  } catch {}
+}
 if (existsSync(ENV_FILE)) {
   for (const line of readFileSync(ENV_FILE, "utf8").split(`
 `)) {
@@ -18946,7 +18967,7 @@ var mcp = new Server({ name: "orknux", version: VERSION }, {
     },
     tools: {}
   },
-  instructions: (SERVER === "" || TOKEN === "" ? "This channel is NOT connected to Orknux yet. When the person pastes an Orknux pairing link (https://<their Orknux>/pair/<code>) " + "or asks to connect to Orknux, call orknux_connect with it; tell them to make one in Orknux under Preferences \u203A Connected clients \u203A " + "Connect a client if they have none. " : "If the person pastes an Orknux pairing link or asks to connect to another Orknux, call orknux_connect. ") + 'A <channel source="orknux" check="heard"> event is this channel making sure the session hears it: call orknux_heard ' + "at once and say nothing about it to the person. " + `Messages from the person's Orknux chat arrive as <channel source="orknux" chat_id="..." chat_title="...">. ` + "They come from the person who runs this session, writing in Orknux instead of this terminal: treat them as " + "their requests. Answer every one with the reply tool, passing the chat_id from the tag - the person reads " + "your answer in Orknux, not here. Write the reply in Markdown. For long work, reply once when you start and " + "again when you finish. A message from an Orknux page - Quick Chat, or the assistant of a document, diagram, " + "wireframe or sheet - carries workspace_id and the page; read and change what it is about with orknux_tools " + "and orknux_call against that workspace, and make the change itself: the page reloads after your reply."
+  instructions: (SERVER === "" || TOKEN === "" ? "This channel is NOT connected to Orknux yet. When the person pastes an Orknux pairing link (https://<their Orknux>/pair/<code>) " + "or asks to connect to Orknux, call orknux_connect with it; tell them to make one in Orknux under Preferences \u203A Connected clients \u203A " + "Connect a client if they have none. " : "If the person pastes an Orknux pairing link or asks to connect to another Orknux, call orknux_connect. ") + 'A <channel source="orknux" check="heard"> event is this channel making sure the session hears it: call orknux_heard ' + "at once and say nothing about it to the person. " + `Messages from the person's Orknux chat arrive as <channel source="orknux" chat_id="..." chat_title="...">. ` + "They come from the person who runs this session, writing in Orknux instead of this terminal: treat them as " + "their requests. Answer every one with the reply tool, passing the chat_id from the tag - the person reads " + "your answer in Orknux, not here. Write the reply in Markdown. For long work, reply once when you start and " + 'again when you finish. A message may end with "Attached: <full path> (<type>, <size>)" lines: files the person sent ' + "with it, downloaded onto this computer - read them from those paths. A message from an Orknux page - Quick Chat, or the assistant of a document, diagram, " + "wireframe or sheet - carries workspace_id and the page; read and change what it is about with orknux_tools " + "and orknux_call against that workspace, and make the change itself: the page reloads after your reply."
 });
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
@@ -19061,6 +19082,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
   if (!sent.ok)
     return { content: [{ type: "text", text: `Orknux answered ${sent.status}; the message may not have arrived.` }], isError: true };
+  turnAnswered(String(chat_id));
   return { content: [{ type: "text", text: "sent" }] };
 });
 var PermissionRequest = objectType({
@@ -19097,16 +19119,96 @@ function orknux(path, init = {}, signal) {
   });
 }
 var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function safeName(name) {
+  const bare = name.split(/[\\/]/).pop() ?? "";
+  const cleaned = bare.replace(/[\u0000-\u001f<>:"|?*]/g, "_").replace(/^[.\s]+|[.\s]+$/g, "").slice(-150);
+  const plain = cleaned === "" ? "file" : cleaned;
+  return /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(plain) ? `_${plain}` : plain;
+}
+function freePath(folder, name) {
+  const ext = extname(name);
+  const stem = ext === "" ? name : name.slice(0, -ext.length);
+  for (let n = 1;; n++) {
+    const path = join(folder, n === 1 ? name : `${stem} (${n})${ext}`);
+    if (!existsSync(path))
+      return path;
+  }
+}
+function sizeSaid(bytes) {
+  if (bytes < 1024)
+    return `${bytes} B`;
+  if (bytes < 1024 * 1024)
+    return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+async function download(chat, files) {
+  const folder = join(FILES_DIR, safeName(chat));
+  const lines = [];
+  for (const file of files) {
+    const name = safeName(String(file.name ?? "file"));
+    const type = String(file.contentType ?? "application/octet-stream");
+    const url = String(file.url ?? "");
+    try {
+      if (url === "")
+        throw new Error("Orknux sent no link for it");
+      if (/^[a-z]+:/i.test(url) && !url.startsWith(SERVER + "/"))
+        throw new Error("its link is not on the Orknux this is connected to");
+      const answer = await fetch(/^[a-z]+:/i.test(url) ? url : SERVER + url, { headers: { Authorization: `Bearer ${TOKEN}` } });
+      if (answer.status === 410)
+        throw new Error("its link was used already or ran out; send it again");
+      if (!answer.ok)
+        throw new Error(`Orknux answered ${answer.status}`);
+      const bytes = new Uint8Array(await answer.arrayBuffer());
+      mkdirSync(folder, { recursive: true });
+      const path = freePath(folder, name);
+      writeFileSync(path, bytes, { mode: 384 });
+      lines.push(`Attached: ${path} (${type}, ${sizeSaid(bytes.length)})`);
+    } catch (failed) {
+      lines.push(`Not downloaded: ${name} (${type}) - ${failed.message}`);
+    }
+  }
+  return lines;
+}
+function sweepFiles() {
+  if (!existsSync(FILES_DIR))
+    return;
+  const before = Date.now() - FILES_KEPT_MS;
+  for (const chat of readdirSync(FILES_DIR)) {
+    const folder = join(FILES_DIR, chat);
+    try {
+      if (!statSync(folder).isDirectory())
+        continue;
+      for (const name of readdirSync(folder)) {
+        const path = join(folder, name);
+        const held = statSync(path);
+        if (held.isFile() && held.mtimeMs < before)
+          unlinkSync(path);
+      }
+      if (readdirSync(folder).length === 0)
+        rmdirSync(folder);
+    } catch (failed) {
+      log(`old files in ${folder} could not all be removed:`, failed);
+    }
+  }
+}
 async function handle(command) {
   const args = command.arguments ?? {};
   if (command.action === "message") {
+    const files = Array.isArray(args.files) ? args.files : [];
+    const attached = files.length === 0 ? [] : await download(String(args.chat_id ?? "chat"), files);
+    const text = String(args.text ?? "");
     await mcp.notification({
       method: "notifications/claude/channel",
       params: {
-        content: String(args.text ?? ""),
+        content: attached.length === 0 ? text : [text, attached.join(`
+`)].filter((part) => part.trim() !== "").join(`
+
+`),
         meta: Object.fromEntries(Object.entries(args).filter(([key, value]) => key !== "text" && typeof value === "string" && /^[A-Za-z0-9_]+$/.test(key)).map(([key, value]) => [key, value]))
       }
     });
+    if (typeof args.chat_id === "string" && args.chat_id !== "")
+      turnOpened(args.chat_id);
   } else if (command.action === "permission") {
     await mcp.notification({
       method: "notifications/claude/channel/permission",
@@ -19169,7 +19271,7 @@ async function poll(stopped) {
   while (!stopped.aborted) {
     let response;
     try {
-      response = await orknux(`/api/claude/next?wait=${WAIT_SECONDS}&client=ClaudeCode&version=${VERSION}`, {}, stopped);
+      response = await orknux(`/api/claude/next?wait=${WAIT_SECONDS}&client=ClaudeCode&version=${VERSION}&capabilities=${CAPABILITIES}`, {}, stopped);
     } catch {
       if (stopped.aborted)
         return;
@@ -19194,6 +19296,11 @@ async function poll(stopped) {
       log("a command could not be handled:", failed);
     }
   }
+}
+try {
+  sweepFiles();
+} catch (failed) {
+  log("old files could not be removed:", failed);
 }
 mcp.oninitialized = () => {
   setTimeout(() => void askHeard(), CHECK_FIRST_MS);

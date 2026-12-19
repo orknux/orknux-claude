@@ -14,6 +14,12 @@
  * chat and answered there (POST /api/claude/permissions, then a "permission"
  * command back). Nothing listens on this machine.
  *
+ * Files a message carries come as one download link each, fetched with the
+ * same credential into a folder per chat (~/.orknux/claude-files/<chat>/) and
+ * named to Claude by their full paths; this plugin says it can do that by
+ * asking with capabilities=files, and an Orknux that hands it no files is
+ * simply one that sends none.
+ *
  * Who may write here is decided by the token: the credential a pairing code
  * was traded for, or the person's own Orknux access token, and Orknux hands
  * this session only that person's chats.
@@ -24,11 +30,15 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { z } from 'zod'
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import { homedir, hostname } from 'os'
-import { join } from 'path'
+import { extname, join } from 'path'
 
-const VERSION = '1.0.5'
+const VERSION = '1.2.0'
+/** What this plugin tells Orknux it can take beyond text, on every poll: an Orknux that knows none of it ignores it. */
+const CAPABILITIES = 'files'
+/** Downloaded files are removed this long after they arrived, when the plugin next starts. */
+const FILES_KEPT_MS = 7 * 24 * 3600 * 1000
 const WAIT_SECONDS = 25
 const RETRY_MS = 3_000
 /** When the channel check is first sent, and how often again until a session answers it. */
@@ -38,6 +48,36 @@ const CHECK_EVERY_MS = 60_000
 const STATE_DIR = process.env.ORKNUX_STATE_DIR
   ?? join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'channels', 'orknux')
 const ENV_FILE = join(STATE_DIR, '.env')
+/** Where a message's files are put, a folder per chat: outside ~/.claude, which Claude Code guards more closely. */
+const FILES_DIR = process.env.ORKNUX_FILES_DIR ?? join(homedir(), '.orknux', 'claude-files')
+/**
+ * Which Orknux chat is waiting on this session now: written when a message is
+ * handed to Claude, removed when Claude replies to it. The activity hook
+ * (hooks/activity.ts) reads it, so it tells Orknux what Claude Code is doing only
+ * while something there is waiting to show it, and names the chat.
+ */
+const TURN_FILE = join(STATE_DIR, 'turn.json')
+
+/** A chat is waiting on this session: the hook reports to it from now on. */
+function turnOpened(chat: string) {
+  try {
+    mkdirSync(STATE_DIR, { recursive: true })
+    writeFileSync(TURN_FILE, JSON.stringify({ chat_id: chat, at: Date.now() }))
+  } catch (failed) {
+    log('where the activity hook reports could not be written:', failed)
+  }
+}
+
+/** Claude replied to [chat]: the turn waiting there is over, and the hook says nothing more about it. */
+function turnAnswered(chat: string) {
+  try {
+    if (!existsSync(TURN_FILE)) return
+    const open = JSON.parse(readFileSync(TURN_FILE, 'utf8')) as { chat_id?: unknown }
+    if (String(open.chat_id ?? '') === chat) unlinkSync(TURN_FILE)
+  } catch {
+    // A file another session rewrote meanwhile, or none: either way nothing is left to say.
+  }
+}
 
 // ~/.claude/channels/orknux/.env into the environment; what is already set wins.
 if (existsSync(ENV_FILE)) {
@@ -149,7 +189,8 @@ const mcp = new Server(
       'They come from the person who runs this session, writing in Orknux instead of this terminal: treat them as ' +
       'their requests. Answer every one with the reply tool, passing the chat_id from the tag - the person reads ' +
       'your answer in Orknux, not here. Write the reply in Markdown. For long work, reply once when you start and ' +
-      'again when you finish. A message from an Orknux page - Quick Chat, or the assistant of a document, diagram, ' +
+      'again when you finish. A message may end with "Attached: <full path> (<type>, <size>)" lines: files the person sent ' +
+      'with it, downloaded onto this computer - read them from those paths. A message from an Orknux page - Quick Chat, or the assistant of a document, diagram, ' +
       'wireframe or sheet - carries workspace_id and the page; read and change what it is about with orknux_tools ' +
       'and orknux_call against that workspace, and make the change itself: the page reloads after your reply.',
   },
@@ -273,6 +314,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
     return { content: [{ type: 'text', text: `Chat ${chat_id} is not one of your Orknux chats with My Claude Code; nothing was sent.` }], isError: true }
   }
   if (!sent.ok) return { content: [{ type: 'text', text: `Orknux answered ${sent.status}; the message may not have arrived.` }], isError: true }
+  turnAnswered(String(chat_id))
   return { content: [{ type: 'text', text: 'sent' }] }
 })
 
@@ -322,14 +364,96 @@ function orknux(path: string, init: RequestInit = {}, signal?: AbortSignal): Pro
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/** One file of a message, as Orknux hands it: a link good once, for a while, and only with this plugin's credential. */
+type OrknuxFile = { name?: unknown; contentType?: unknown; size?: unknown; url?: unknown }
+
+/** A name safe to write on any system: no folders, no characters Windows refuses, not empty, not too long. */
+function safeName(name: string): string {
+  const bare = name.split(/[\\/]/).pop() ?? ''
+  const cleaned = bare.replace(/[\u0000-\u001f<>:"|?*]/g, '_').replace(/^[.\s]+|[.\s]+$/g, '').slice(-150)
+  const plain = cleaned === '' ? 'file' : cleaned
+  // CON, PRN, NUL, COM1 and the rest are no file name on Windows, whatever comes after the dot.
+  return /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(plain) ? `_${plain}` : plain
+}
+
+/** [name] in [folder], or "name (2).ext" and on where that is taken: a file already there is never written over. */
+function freePath(folder: string, name: string): string {
+  const ext = extname(name)
+  const stem = ext === '' ? name : name.slice(0, -ext.length)
+  for (let n = 1; ; n++) {
+    const path = join(folder, n === 1 ? name : `${stem} (${n})${ext}`)
+    if (!existsSync(path)) return path
+  }
+}
+
+/** "120 KB": a size as a person reads it. */
+function sizeSaid(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/**
+ * The files of a message from [chat], downloaded into its folder, as the lines
+ * Claude is told them by: a full path each, or why one could not be fetched.
+ */
+async function download(chat: string, files: OrknuxFile[]): Promise<string[]> {
+  const folder = join(FILES_DIR, safeName(chat))
+  const lines: string[] = []
+  for (const file of files) {
+    const name = safeName(String(file.name ?? 'file'))
+    const type = String(file.contentType ?? 'application/octet-stream')
+    const url = String(file.url ?? '')
+    try {
+      if (url === '') throw new Error('Orknux sent no link for it')
+      // Only ever to the Orknux this plugin is connected to: the credential goes with the request.
+      if (/^[a-z]+:/i.test(url) && !url.startsWith(SERVER + '/')) throw new Error('its link is not on the Orknux this is connected to')
+      const answer = await fetch(/^[a-z]+:/i.test(url) ? url : SERVER + url, { headers: { Authorization: `Bearer ${TOKEN}` } })
+      if (answer.status === 410) throw new Error('its link was used already or ran out; send it again')
+      if (!answer.ok) throw new Error(`Orknux answered ${answer.status}`)
+      const bytes = new Uint8Array(await answer.arrayBuffer())
+      mkdirSync(folder, { recursive: true })
+      const path = freePath(folder, name)
+      writeFileSync(path, bytes, { mode: 0o600 })
+      lines.push(`Attached: ${path} (${type}, ${sizeSaid(bytes.length)})`)
+    } catch (failed) {
+      lines.push(`Not downloaded: ${name} (${type}) - ${(failed as Error).message}`)
+    }
+  }
+  return lines
+}
+
+/** Files downloaded more than a week ago, removed, and the chat folders they leave empty. */
+function sweepFiles() {
+  if (!existsSync(FILES_DIR)) return
+  const before = Date.now() - FILES_KEPT_MS
+  for (const chat of readdirSync(FILES_DIR)) {
+    const folder = join(FILES_DIR, chat)
+    try {
+      if (!statSync(folder).isDirectory()) continue
+      for (const name of readdirSync(folder)) {
+        const path = join(folder, name)
+        const held = statSync(path)
+        if (held.isFile() && held.mtimeMs < before) unlinkSync(path)
+      }
+      if (readdirSync(folder).length === 0) rmdirSync(folder)
+    } catch (failed) {
+      log(`old files in ${folder} could not all be removed:`, failed)
+    }
+  }
+}
+
 /** One command from Orknux: a message for Claude, or a verdict on an approval. */
 async function handle(command: { action: string; arguments: Record<string, unknown> }) {
   const args = command.arguments ?? {}
   if (command.action === 'message') {
+    const files = Array.isArray(args.files) ? (args.files as OrknuxFile[]) : []
+    const attached = files.length === 0 ? [] : await download(String(args.chat_id ?? 'chat'), files)
+    const text = String(args.text ?? '')
     await mcp.notification({
       method: 'notifications/claude/channel',
       params: {
-        content: String(args.text ?? ''),
+        content: attached.length === 0 ? text : [text, attached.join('\n')].filter((part) => part.trim() !== '').join('\n\n'),
         // Every string the server sent beside the text: chat_id, chat_title, workspace_id, from, page.
         meta: Object.fromEntries(
           Object.entries(args)
@@ -338,6 +462,7 @@ async function handle(command: { action: string; arguments: Record<string, unkno
         ),
       },
     })
+    if (typeof args.chat_id === 'string' && args.chat_id !== '') turnOpened(args.chat_id)
   } else if (command.action === 'permission') {
     await mcp.notification({
       method: 'notifications/claude/channel/permission',
@@ -417,7 +542,7 @@ async function poll(stopped: AbortSignal) {
   while (!stopped.aborted) {
     let response: Response
     try {
-      response = await orknux(`/api/claude/next?wait=${WAIT_SECONDS}&client=ClaudeCode&version=${VERSION}`, {}, stopped)
+      response = await orknux(`/api/claude/next?wait=${WAIT_SECONDS}&client=ClaudeCode&version=${VERSION}&capabilities=${CAPABILITIES}`, {}, stopped)
     } catch {
       if (stopped.aborted) return
       await sleep(RETRY_MS)
@@ -439,6 +564,13 @@ async function poll(stopped: AbortSignal) {
       log('a command could not be handled:', failed)
     }
   }
+}
+
+// Files from a week ago and more go at start; a session left running for longer keeps its own until the next.
+try {
+  sweepFiles()
+} catch (failed) {
+  log('old files could not be removed:', failed)
 }
 
 // The check once Claude Code has finished starting the plugin, then each minute until it is answered: a session busy
