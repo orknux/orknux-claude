@@ -171,6 +171,18 @@ to answer again once it is. An Orknux from before question cards (or a place
 that draws none, such as a Slack thread) answers 404, and the plugin asks in a
 reply with lettered options instead.
 
+A chat's history is kept in Orknux, not in the Claude Code session, so a
+session started again - a restart, a new terminal - is handed only the newest
+message. Orknux says on each message how many lines of the chat came before
+it, and the first message the plugin hands Claude from each chat after it
+starts says so: "This chat has 12 earlier messages in Orknux that this session
+has not seen". Claude then reads them with the `history` tool, which asks
+`/api/claude/chats/{chat}/messages` with the plugin's credential and answers a
+transcript, oldest first, a page at a time - only your own chats with My
+Claude Code, text only, with files named. An Orknux from before the history
+door says nothing on a message, and the tool says the history cannot be read
+from it.
+
 It also brings two tools, `orknux_tools` and `orknux_call`, which reach the
 workspace's own MCP server (`/mcp/{workspace}`) with your token, through the
 official MCP client - so Claude Code can read and change what a page is about
@@ -192,7 +204,7 @@ test/run.sh
 ```
 
 Runs the plugin the way Claude Code does, spawned over stdio by an MCP client,
-against a stub Orknux, and checks messages, replies, approvals and verdicts;
+against a stub Orknux, and checks messages, replies, approvals, verdicts and the chat history;
 then runs the activity hook as Claude Code runs a hook, a command with its JSON
 on stdin (`test/hook-check.ts`). The server's half is `ClaudeCodeChatsTest` in
 orknux-server.

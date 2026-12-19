@@ -23,6 +23,12 @@
  * asking with capabilities=files, and an Orknux that hands it no files is
  * simply one that sends none.
  *
+ * A chat's thread is Orknux's, not this session's: a session started after
+ * some of it was written - a restart, a new terminal - is handed the newest
+ * message only. Orknux says on a message how many lines came before it
+ * (earlier), the first message of each chat this process delivers says so to
+ * Claude, and the history tool reads them (GET /api/claude/chats/{id}/messages).
+ *
  * Who may write here is decided by the token: the credential a pairing code
  * was traded for, or the person's own Orknux access token, and Orknux hands
  * this session only that person's chats.
@@ -37,7 +43,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync,
 import { homedir, hostname } from 'os'
 import { extname, join } from 'path'
 
-const VERSION = '1.3.0'
+const VERSION = '1.4.0'
 /** What this plugin tells Orknux it can take beyond text, on every poll: an Orknux that knows none of it ignores it. */
 const CAPABILITIES = 'files'
 /** Downloaded files are removed this long after they arrived, when the plugin next starts. */
@@ -199,7 +205,10 @@ const mcp = new Server(
       'call the ask tool with the question and its options instead of writing a lettered or numbered list in a reply: Orknux ' +
       'draws them as buttons. The answer arrives later as a <channel> message carrying question_id; after asking, end your turn ' +
       'without repeating the question. A message may end with "Attached: <full path> (<type>, <size>)" lines: files the person sent ' +
-      'with it, downloaded onto this computer - read them from those paths. A message from an Orknux page - Quick Chat, or the assistant of a document, diagram, ' +
+      'with it, downloaded onto this computer - read them from those paths. The chat\'s history is kept in Orknux, not in this session: ' +
+      'a message saying the chat has earlier messages this session has not seen means this session was started after they were written - ' +
+      'when what it asks refers back to them ("proceed", "as we agreed", "the plan"), call the history tool with its chat_id before answering, ' +
+      'rather than asking the person to repeat themselves. A message from an Orknux page - Quick Chat, or the assistant of a document, diagram, ' +
       'wireframe or sheet - carries workspace_id and the page; read and change what it is about with orknux_tools ' +
       'and orknux_call against that workspace, and make the change itself: the page reloads after your reply.',
   },
@@ -260,6 +269,22 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           text: { type: 'string', description: 'The message, in Markdown.' },
         },
         required: ['chat_id', 'text'],
+      },
+    },
+    {
+      name: 'history',
+      description:
+        'Reads the earlier messages of an Orknux chat - what the person and Claude Code said there before this session saw it, ' +
+        'oldest first, the newest page unless before is given. Call it when a <channel> message says the chat has earlier messages ' +
+        'this session has not seen and the message refers back to them. Text only: files are named, not fetched.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          chat_id: { type: 'string', description: 'The chat_id from the <channel> tag.' },
+          before: { type: 'number', description: 'Read the messages before this one, by the number the previous page gave; leave out for the newest.' },
+          limit: { type: 'number', description: 'How many messages at most; Orknux caps it and picks a default when left out.' },
+        },
+        required: ['chat_id'],
       },
     },
     {
@@ -351,6 +376,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
     hearing()
     return ask(request.params.arguments as AskArguments)
   }
+  if (request.params.name === 'history') return history(request.params.arguments as HistoryArguments)
   if (request.params.name !== 'reply') throw new Error(`unknown tool: ${request.params.name}`)
   // A reply is only ever written to a channel event, so a session that replies hears the channel.
   hearing()
@@ -445,6 +471,89 @@ async function ask(args: AskArguments): Promise<ToolAnswer> {
     'This Orknux cannot draw the question as buttons here, so it was sent as a reply with lettered options. The person ' +
       'answers with a letter in their next message, which arrives as usual. End your turn now.',
   )
+}
+
+/** What the history tool is called with. */
+type HistoryArguments = { chat_id?: unknown; before?: unknown; limit?: unknown }
+
+/** One line of a chat as Orknux hands it back from /api/claude/chats/{id}/messages. */
+type HistoryLine = { index?: unknown; role?: unknown; text?: unknown; at?: unknown; from?: unknown; files?: unknown }
+
+/** "2026-12-19 18:02": when a line was said, as the server wrote it down; empty where it did not. */
+function whenSaid(at: unknown): string {
+  const found = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(String(at ?? ''))
+  return found ? `${found[1]} ${found[2]}` : ''
+}
+
+/** A chat's lines as a transcript Claude reads: "You (2026-12-19 18:02): ..." and "Claude Code (...): ...". */
+function transcript(chat: string, lines: HistoryLine[], more: boolean, total: number | undefined): string {
+  if (lines.length === 0) return `Chat ${chat} has no earlier messages${more ? ' on this page' : ''}.`
+  const first = Number(lines[0].index)
+  const last = Number(lines[lines.length - 1].index)
+  const numbered = Number.isFinite(first) && Number.isFinite(last)
+  const head = numbered
+    ? `Chat ${chat}, messages ${first + 1}-${last + 1}${total !== undefined ? ` of ${total}` : ''}, oldest first. "You" is the person; "Claude Code" is what an earlier session answered.`
+    : `Chat ${chat}, oldest first. "You" is the person; "Claude Code" is what an earlier session answered.`
+  const said = lines.map((line) => {
+    const who = typeof line.from === 'string' && line.from !== '' ? line.from : line.role === 'user' ? 'You' : 'Claude Code'
+    const when = whenSaid(line.at)
+    const files = Array.isArray(line.files) && line.files.length > 0 ? `\n(attached: ${line.files.map(String).join(', ')})` : ''
+    return `${who}${when ? ` (${when})` : ''}: ${String(line.text ?? '')}${files}`
+  })
+  const foot = more && numbered ? [`Earlier messages exist: call history with chat_id "${chat}" and before=${first} for the page before these.`] : []
+  return [head, ...said, ...foot].join('\n\n')
+}
+
+/**
+ * The earlier messages of an Orknux chat, read from Orknux with this plugin's
+ * credential: a Claude Code session started after they were written - a
+ * restart, a new terminal - has none of them, and Orknux keeps the thread.
+ * An Orknux without the door answers 404, as it does for a chat that is not
+ * the person's; either way the history cannot be read from here.
+ */
+async function history(args: HistoryArguments): Promise<ToolAnswer> {
+  const chat = String(args?.chat_id ?? '').trim()
+  if (chat === '') return said('Give the chat_id from the <channel> tag.', true)
+  const query = new URLSearchParams()
+  const before = Number(args.before)
+  const limit = Number(args.limit)
+  if (args.before !== undefined && args.before !== null && Number.isInteger(before) && before >= 0) query.set('before', String(before))
+  if (args.limit !== undefined && args.limit !== null && Number.isInteger(limit) && limit > 0) query.set('limit', String(limit))
+  const asked = query.toString()
+  let answer: Response
+  try {
+    answer = await orknux(`/api/claude/chats/${encodeURIComponent(chat)}/messages${asked ? `?${asked}` : ''}`)
+  } catch (failed) {
+    return said(`Orknux could not be asked for the history: ${(failed as Error).message}`, true)
+  }
+  if (answer.status === 404) {
+    return said(
+      `The history of chat ${chat} cannot be read from this Orknux: it is not one of the person's chats with My Claude Code, or ` +
+        'this Orknux is older than the history door. Ask the person for what you need from earlier.',
+      true,
+    )
+  }
+  if (!answer.ok) return said(`Orknux answered ${answer.status}; the history could not be read.`, true)
+  const page = (await answer.json().catch(() => ({}))) as { messages?: unknown; more?: unknown; total?: unknown }
+  const lines = Array.isArray(page.messages) ? (page.messages as HistoryLine[]) : []
+  return said(transcript(chat, lines, page.more === true, typeof page.total === 'number' ? page.total : undefined))
+}
+
+/**
+ * The chats this process has handed Claude a message from. The first message
+ * of a chat it has not - which after a restart is every chat - says how much
+ * came before it, where Orknux said so, and that the history tool reads it.
+ */
+const seenChats = new Set<string>()
+
+/** The line the first message of a chat carries when Orknux says [earlier] lines came before it; empty otherwise. */
+function unseenNote(chat: string, earlier: unknown): string {
+  const count = Number(earlier)
+  if (chat === '' || seenChats.has(chat)) return ''
+  seenChats.add(chat)
+  if (!Number.isInteger(count) || count <= 0) return ''
+  return `(This chat has ${count} earlier message${count === 1 ? '' : 's'} in Orknux that this session has not seen. ` +
+    `If they matter to answering this, call the history tool with chat_id "${chat}" before answering.)`
 }
 
 const PermissionRequest = z.object({
@@ -579,14 +688,15 @@ async function handle(command: { action: string; arguments: Record<string, unkno
     const files = Array.isArray(args.files) ? (args.files as OrknuxFile[]) : []
     const attached = files.length === 0 ? [] : await download(String(args.chat_id ?? 'chat'), files)
     const text = String(args.text ?? '')
+    const note = unseenNote(typeof args.chat_id === 'string' ? args.chat_id : '', args.earlier)
     await mcp.notification({
       method: 'notifications/claude/channel',
       params: {
-        content: attached.length === 0 ? text : [text, attached.join('\n')].filter((part) => part.trim() !== '').join('\n\n'),
-        // Every string the server sent beside the text: chat_id, chat_title, workspace_id, from, page.
+        content: [text, attached.join('\n'), note].filter((part) => part.trim() !== '').join('\n\n'),
+        // Every string the server sent beside the text: chat_id, chat_title, workspace_id, from, page. Not earlier: the note says it, once.
         meta: Object.fromEntries(
           Object.entries(args)
-            .filter(([key, value]) => key !== 'text' && typeof value === 'string' && /^[A-Za-z0-9_]+$/.test(key))
+            .filter(([key, value]) => key !== 'text' && key !== 'earlier' && typeof value === 'string' && /^[A-Za-z0-9_]+$/.test(key))
             .map(([key, value]) => [key, value as string]),
         ),
       },

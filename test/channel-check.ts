@@ -32,6 +32,7 @@ const served = new Map<string, { status: number; body?: string; type?: string }>
   ['/api/claude/files/older', { status: 404 }],
 ])
 const fetchedWith: string[] = []
+const historyAsked: string[] = []
 // A file downloaded eight days ago, and one yesterday: the first goes when the plugin starts, the second stays.
 mkdirSync(join(FILES, '9'), { recursive: true })
 writeFileSync(join(FILES, '9', 'old.txt'), 'old')
@@ -84,6 +85,21 @@ const stub = Bun.serve({
       const file = served.get(url.pathname)
       if (!file) return new Response(null, { status: 404 })
       return new Response(file.body ?? null, { status: file.status, headers: file.type ? { 'Content-Type': file.type } : {} })
+    }
+    // The history door: chat 42's thread, a page at a time; any other chat - or an Orknux older than the door - answers 404.
+    const thread = /^\/api\/claude\/chats\/([^/]+)\/messages$/.exec(url.pathname)
+    if (thread && req.method === 'GET') {
+      historyAsked.push(url.search)
+      if (decodeURIComponent(thread[1]) !== '42') return new Response(null, { status: 404 })
+      const lines = [
+        { index: 0, role: 'user', text: 'plan the foundry', at: '2026-12-19T18:02:11.5+01:00', from: null, files: [] },
+        { index: 1, role: 'assistant', text: 'The plan: three steps.', at: '2026-12-19T18:03:40+01:00', from: null, files: [] },
+        { index: 2, role: 'user', text: 'and this drawing', at: '2026-12-19T18:05:00+01:00', from: null, files: ['mould.png'] },
+      ]
+      const before = url.searchParams.has('before') ? Number(url.searchParams.get('before')) : lines.length
+      const limit = Number(url.searchParams.get('limit') ?? 50)
+      const start = Math.max(0, before - limit)
+      return Response.json({ messages: lines.slice(start, before), more: start > 0, total: lines.length })
     }
     if (url.pathname === '/api/claude/next') {
       polls.push(auth!)
@@ -215,7 +231,8 @@ await until(() => messages().length === 5)
 check('a file whose link the server does not answer is said, not fatal', String(messages()[4]?.params?.content).includes('Not downloaded: x.bin (application/octet-stream) - Orknux answered 404'), String(messages()[4]?.params?.content))
 
 const tools = await client.listTools()
-check('it offers connecting, the workspace tools, the check, a reply tool and an ask tool', tools.tools.map((t) => t.name).sort().join() === 'ask,orknux_call,orknux_connect,orknux_heard,orknux_tools,reply', tools.tools.map((t) => t.name).join())
+check('it offers connecting, the workspace tools, the check, a reply tool, an ask tool and the history', tools.tools.map((t) => t.name).sort().join() === 'ask,history,orknux_call,orknux_connect,orknux_heard,orknux_tools,reply', tools.tools.map((t) => t.name).join())
+
 const askTool = tools.tools.find((t) => t.name === 'ask')
 check('the ask tool tells Claude to use it instead of a lettered list', String(askTool?.description ?? '').includes('instead') && String(askTool?.description ?? '').includes('answer with a letter'), askTool?.description)
 check('and the instructions say so too', (client.getInstructions() ?? '').includes('ask tool') && (client.getInstructions() ?? '').includes('question_id'))
@@ -254,6 +271,38 @@ await until(() => messages().some((n) => n.params?.meta?.question_id === '77'))
 const answerEvent = messages().find((n) => n.params?.meta?.question_id === '77')
 check('the answer reaches Claude as a channel event naming the question', answerEvent?.params?.meta?.chat_id === '42' && String(answerEvent?.params?.content).includes('"SQLite"'), JSON.stringify(answerEvent?.params))
 
+// A session started again: Orknux says how much of the chat came before, the first message from it says so, and history reads it.
+check('the instructions tell Claude the history is in Orknux and how to read it', (client.getInstructions() ?? '').includes('history tool'))
+const beforeUnseen = messages().length
+commands.push({ id: 'h1', action: 'message', arguments: { chat_id: '43', chat_title: 'Foundry', text: 'proceed with the foundry', earlier: '12' } })
+await until(() => messages().length === beforeUnseen + 1)
+const unseen = messages()[beforeUnseen]
+check('the first message from a chat this process has not seen says it has earlier messages, and how to read them', String(unseen?.params?.content).startsWith('proceed with the foundry\n\n') && String(unseen?.params?.content).includes('12 earlier messages') && String(unseen?.params?.content).includes('call the history tool with chat_id "43"'), JSON.stringify(unseen?.params))
+check('the count is said in words, not passed on as an attribute', unseen?.params?.meta?.earlier === undefined && unseen?.params?.meta?.chat_id === '43', JSON.stringify(unseen?.params?.meta))
+commands.push({ id: 'h2', action: 'message', arguments: { chat_id: '43', text: 'and then?', earlier: '14' } })
+await until(() => messages().length === beforeUnseen + 2)
+check('the next message from that chat does not say it again', messages()[beforeUnseen + 1]?.params?.content === 'and then?', JSON.stringify(messages()[beforeUnseen + 1]?.params))
+commands.push({ id: 'h3', action: 'message', arguments: { chat_id: '42', text: 'more', earlier: '9' } })
+await until(() => messages().length === beforeUnseen + 3)
+check('nor does a chat this process has delivered from already', messages()[beforeUnseen + 2]?.params?.content === 'more', JSON.stringify(messages()[beforeUnseen + 2]?.params))
+commands.push({ id: 'h4', action: 'message', arguments: { chat_id: '44', text: 'a new chat' } })
+await until(() => messages().length === beforeUnseen + 4)
+check('and a chat Orknux gives no count for - a new one, or an older Orknux - arrives as it always did', messages()[beforeUnseen + 3]?.params?.content === 'a new chat', JSON.stringify(messages()[beforeUnseen + 3]?.params))
+
+const read = await client.callTool({ name: 'history', arguments: { chat_id: '42', limit: 2 } })
+const readText = String((read.content as any)?.[0]?.text ?? '')
+check('history reads the newest page of the chat as a transcript, oldest first, with the names the chat shows', !read.isError &&
+  readText.includes('Chat 42, messages 2-3 of 3, oldest first') &&
+  readText.includes('Claude Code (2026-12-19 18:03): The plan: three steps.\n\nYou (2026-12-19 18:05): and this drawing\n(attached: mould.png)') &&
+  !readText.includes('plan the foundry'), readText)
+check('it says there is more, and how to read it', readText.includes('before=1'), readText)
+check('it asks Orknux for the chat with the limit, signed as the plugin', historyAsked.at(-1) === '?limit=2', historyAsked.join())
+const back = await client.callTool({ name: 'history', arguments: { chat_id: '42', before: 1 } })
+const backText = String((back.content as any)?.[0]?.text ?? '')
+check('and before pages back to the start', !back.isError && backText.includes('You (2026-12-19 18:02): plan the foundry') && !backText.includes('Earlier messages exist'), backText)
+const older = await client.callTool({ name: 'history', arguments: { chat_id: '99' } })
+check('an Orknux without the door, or a chat not the person\'s, is said in words', !!older.isError && JSON.stringify(older.content).includes('cannot be read from this Orknux'), JSON.stringify(older.content))
+
 const refused = await client.callTool({ name: 'reply', arguments: { chat_id: 'nope', text: 'x' } })
 check('a chat that is not the person\'s is said to Claude as not sent', !!refused.isError, JSON.stringify(refused.content))
 
@@ -269,7 +318,7 @@ commands.push({ id: '2', action: 'permission', arguments: { request_id: 'ABCDE',
 await until(() => notifications.some((n) => n.method === 'notifications/claude/channel/permission'))
 const verdict = notifications.find((n) => n.method === 'notifications/claude/channel/permission')
 check('the answer from Orknux goes back to Claude Code as a verdict', verdict?.params?.request_id === 'abcde' && verdict?.params?.behavior === 'allow', JSON.stringify(verdict))
-check('and never as a message to Claude', notifications.filter((n) => n.method === 'notifications/claude/channel' && !isCheck(n)).length === 7)
+check('and never as a message to Claude', notifications.filter((n) => n.method === 'notifications/claude/channel' && !isCheck(n)).length === 11)
 
 // A pairing link pasted into the session: the running channel moves to it, with no restart.
 const BASE = `http://127.0.0.1:${stub.port}`

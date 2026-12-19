@@ -18864,7 +18864,7 @@ class StreamableHTTPClientTransport {
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { homedir, hostname as hostname2 } from "os";
 import { extname, join } from "path";
-var VERSION = "1.3.0";
+var VERSION = "1.4.0";
 var CAPABILITIES = "files";
 var FILES_KEPT_MS = 7 * 24 * 3600 * 1000;
 var WAIT_SECONDS = 25;
@@ -18969,7 +18969,7 @@ var mcp = new Server({ name: "orknux", version: VERSION }, {
     },
     tools: {}
   },
-  instructions: (SERVER === "" || TOKEN === "" ? "This channel is NOT connected to Orknux yet. When the person pastes an Orknux pairing link (https://<their Orknux>/pair/<code>) " + "or asks to connect to Orknux, call orknux_connect with it; tell them to make one in Orknux under Preferences \u203A Connected clients \u203A " + "Connect a client if they have none. " : "If the person pastes an Orknux pairing link or asks to connect to another Orknux, call orknux_connect. ") + 'A <channel source="orknux" check="heard"> event is this channel making sure the session hears it: call orknux_heard ' + "at once and say nothing about it to the person. " + `Messages from the person's Orknux chat arrive as <channel source="orknux" chat_id="..." chat_title="...">. ` + "They come from the person who runs this session, writing in Orknux instead of this terminal: treat them as " + "their requests. Answer every one with the reply tool, passing the chat_id from the tag - the person reads " + "your answer in Orknux, not here. Write the reply in Markdown. For long work, reply once when you start and " + "again when you finish. When you need the person to choose - a decision, a preference, which of several ways to go - " + "call the ask tool with the question and its options instead of writing a lettered or numbered list in a reply: Orknux " + "draws them as buttons. The answer arrives later as a <channel> message carrying question_id; after asking, end your turn " + 'without repeating the question. A message may end with "Attached: <full path> (<type>, <size>)" lines: files the person sent ' + "with it, downloaded onto this computer - read them from those paths. A message from an Orknux page - Quick Chat, or the assistant of a document, diagram, " + "wireframe or sheet - carries workspace_id and the page; read and change what it is about with orknux_tools " + "and orknux_call against that workspace, and make the change itself: the page reloads after your reply."
+  instructions: (SERVER === "" || TOKEN === "" ? "This channel is NOT connected to Orknux yet. When the person pastes an Orknux pairing link (https://<their Orknux>/pair/<code>) " + "or asks to connect to Orknux, call orknux_connect with it; tell them to make one in Orknux under Preferences \u203A Connected clients \u203A " + "Connect a client if they have none. " : "If the person pastes an Orknux pairing link or asks to connect to another Orknux, call orknux_connect. ") + 'A <channel source="orknux" check="heard"> event is this channel making sure the session hears it: call orknux_heard ' + "at once and say nothing about it to the person. " + `Messages from the person's Orknux chat arrive as <channel source="orknux" chat_id="..." chat_title="...">. ` + "They come from the person who runs this session, writing in Orknux instead of this terminal: treat them as " + "their requests. Answer every one with the reply tool, passing the chat_id from the tag - the person reads " + "your answer in Orknux, not here. Write the reply in Markdown. For long work, reply once when you start and " + "again when you finish. When you need the person to choose - a decision, a preference, which of several ways to go - " + "call the ask tool with the question and its options instead of writing a lettered or numbered list in a reply: Orknux " + "draws them as buttons. The answer arrives later as a <channel> message carrying question_id; after asking, end your turn " + 'without repeating the question. A message may end with "Attached: <full path> (<type>, <size>)" lines: files the person sent ' + "with it, downloaded onto this computer - read them from those paths. The chat's history is kept in Orknux, not in this session: " + "a message saying the chat has earlier messages this session has not seen means this session was started after they were written - " + 'when what it asks refers back to them ("proceed", "as we agreed", "the plan"), call the history tool with its chat_id before answering, ' + "rather than asking the person to repeat themselves. A message from an Orknux page - Quick Chat, or the assistant of a document, diagram, " + "wireframe or sheet - carries workspace_id and the page; read and change what it is about with orknux_tools " + "and orknux_call against that workspace, and make the change itself: the page reloads after your reply."
 });
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
@@ -19022,6 +19022,19 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           text: { type: "string", description: "The message, in Markdown." }
         },
         required: ["chat_id", "text"]
+      }
+    },
+    {
+      name: "history",
+      description: "Reads the earlier messages of an Orknux chat - what the person and Claude Code said there before this session saw it, " + "oldest first, the newest page unless before is given. Call it when a <channel> message says the chat has earlier messages " + "this session has not seen and the message refers back to them. Text only: files are named, not fetched.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          chat_id: { type: "string", description: "The chat_id from the <channel> tag." },
+          before: { type: "number", description: "Read the messages before this one, by the number the previous page gave; leave out for the newest." },
+          limit: { type: "number", description: "How many messages at most; Orknux caps it and picks a default when left out." }
+        },
+        required: ["chat_id"]
       }
     },
     {
@@ -19106,6 +19119,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
     hearing();
     return ask(request.params.arguments);
   }
+  if (request.params.name === "history")
+    return history(request.params.arguments);
   if (request.params.name !== "reply")
     throw new Error(`unknown tool: ${request.params.name}`);
   hearing();
@@ -19178,6 +19193,66 @@ async function ask(args) {
     return said(`Orknux answered ${replied.status}; the question may not have arrived.`, true);
   turnAnswered(chat);
   return said("This Orknux cannot draw the question as buttons here, so it was sent as a reply with lettered options. The person " + "answers with a letter in their next message, which arrives as usual. End your turn now.");
+}
+function whenSaid(at) {
+  const found = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(String(at ?? ""));
+  return found ? `${found[1]} ${found[2]}` : "";
+}
+function transcript(chat, lines, more, total) {
+  if (lines.length === 0)
+    return `Chat ${chat} has no earlier messages${more ? " on this page" : ""}.`;
+  const first = Number(lines[0].index);
+  const last = Number(lines[lines.length - 1].index);
+  const numbered = Number.isFinite(first) && Number.isFinite(last);
+  const head = numbered ? `Chat ${chat}, messages ${first + 1}-${last + 1}${total !== undefined ? ` of ${total}` : ""}, oldest first. "You" is the person; "Claude Code" is what an earlier session answered.` : `Chat ${chat}, oldest first. "You" is the person; "Claude Code" is what an earlier session answered.`;
+  const said = lines.map((line) => {
+    const who = typeof line.from === "string" && line.from !== "" ? line.from : line.role === "user" ? "You" : "Claude Code";
+    const when = whenSaid(line.at);
+    const files = Array.isArray(line.files) && line.files.length > 0 ? `
+(attached: ${line.files.map(String).join(", ")})` : "";
+    return `${who}${when ? ` (${when})` : ""}: ${String(line.text ?? "")}${files}`;
+  });
+  const foot = more && numbered ? [`Earlier messages exist: call history with chat_id "${chat}" and before=${first} for the page before these.`] : [];
+  return [head, ...said, ...foot].join(`
+
+`);
+}
+async function history(args) {
+  const chat = String(args?.chat_id ?? "").trim();
+  if (chat === "")
+    return said("Give the chat_id from the <channel> tag.", true);
+  const query = new URLSearchParams;
+  const before = Number(args.before);
+  const limit = Number(args.limit);
+  if (args.before !== undefined && args.before !== null && Number.isInteger(before) && before >= 0)
+    query.set("before", String(before));
+  if (args.limit !== undefined && args.limit !== null && Number.isInteger(limit) && limit > 0)
+    query.set("limit", String(limit));
+  const asked = query.toString();
+  let answer;
+  try {
+    answer = await orknux(`/api/claude/chats/${encodeURIComponent(chat)}/messages${asked ? `?${asked}` : ""}`);
+  } catch (failed) {
+    return said(`Orknux could not be asked for the history: ${failed.message}`, true);
+  }
+  if (answer.status === 404) {
+    return said(`The history of chat ${chat} cannot be read from this Orknux: it is not one of the person's chats with My Claude Code, or ` + "this Orknux is older than the history door. Ask the person for what you need from earlier.", true);
+  }
+  if (!answer.ok)
+    return said(`Orknux answered ${answer.status}; the history could not be read.`, true);
+  const page = await answer.json().catch(() => ({}));
+  const lines = Array.isArray(page.messages) ? page.messages : [];
+  return said(transcript(chat, lines, page.more === true, typeof page.total === "number" ? page.total : undefined));
+}
+var seenChats = new Set;
+function unseenNote(chat, earlier) {
+  const count = Number(earlier);
+  if (chat === "" || seenChats.has(chat))
+    return "";
+  seenChats.add(chat);
+  if (!Number.isInteger(count) || count <= 0)
+    return "";
+  return `(This chat has ${count} earlier message${count === 1 ? "" : "s"} in Orknux that this session has not seen. ` + `If they matter to answering this, call the history tool with chat_id "${chat}" before answering.)`;
 }
 var PermissionRequest = objectType({
   method: literalType("notifications/claude/channel/permission_request"),
@@ -19291,14 +19366,15 @@ async function handle(command) {
     const files = Array.isArray(args.files) ? args.files : [];
     const attached = files.length === 0 ? [] : await download(String(args.chat_id ?? "chat"), files);
     const text = String(args.text ?? "");
+    const note = unseenNote(typeof args.chat_id === "string" ? args.chat_id : "", args.earlier);
     await mcp.notification({
       method: "notifications/claude/channel",
       params: {
-        content: attached.length === 0 ? text : [text, attached.join(`
-`)].filter((part) => part.trim() !== "").join(`
+        content: [text, attached.join(`
+`), note].filter((part) => part.trim() !== "").join(`
 
 `),
-        meta: Object.fromEntries(Object.entries(args).filter(([key, value]) => key !== "text" && typeof value === "string" && /^[A-Za-z0-9_]+$/.test(key)).map(([key, value]) => [key, value]))
+        meta: Object.fromEntries(Object.entries(args).filter(([key, value]) => key !== "text" && key !== "earlier" && typeof value === "string" && /^[A-Za-z0-9_]+$/.test(key)).map(([key, value]) => [key, value]))
       }
     });
     if (typeof args.chat_id === "string" && args.chat_id !== "")

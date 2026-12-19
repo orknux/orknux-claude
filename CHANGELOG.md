@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.4.0
+
+### Added
+
+- A `history` tool: Claude reads the earlier messages of an Orknux chat -
+  what the person and Claude Code said there before this session saw it -
+  as a transcript, oldest first ("You (2026-12-19 18:02): ..." / "Claude
+  Code (2026-12-19 18:03): ..."), the files each message came with named.
+  It reads `/api/claude/chats/{chat}/messages` with the plugin's own
+  credential, the newest page unless `before` asks for the one before it;
+  Orknux decides how many lines a page holds at most.
+
+### Changed
+
+- A Claude Code session started again - a restart, a new terminal - used to
+  be handed only the newest message of a chat, and answered "proceed with
+  the foundry" by asking what the plan was: the chat's history is kept in
+  Orknux, not in the session. Orknux now says on each message how many lines
+  of the chat came before it, and the first message the plugin hands Claude
+  from a chat it has not delivered from since it started says so, with the
+  chat_id to call `history` with. The count is not passed on as an attribute,
+  and later messages from that chat do not repeat it. The channel's
+  instructions tell Claude to read the history when a message refers back to
+  it, rather than ask the person to repeat themselves.
+- An Orknux without the history door sends no count, so nothing is said, and
+  answers the tool 404, which the tool says in words: the history cannot be
+  read from this Orknux.
+
 ## 1.3.0
 
 ### Added
