@@ -12,7 +12,10 @@
  * each into the session as a <channel> event, and posts Claude's replies back
  * (POST /api/claude/replies). Approvals Claude Code wants are relayed into the
  * chat and answered there (POST /api/claude/permissions, then a "permission"
- * command back). Nothing listens on this machine.
+ * command back). A question with options goes up through the ask tool (POST
+ * /api/claude/questions) and is drawn as buttons; the person's answer comes back
+ * later as an ordinary message carrying question_id. Nothing listens on this
+ * machine.
  *
  * Files a message carries come as one download link each, fetched with the
  * same credential into a folder per chat (~/.orknux/claude-files/<chat>/) and
@@ -34,12 +37,15 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync,
 import { homedir, hostname } from 'os'
 import { extname, join } from 'path'
 
-const VERSION = '1.2.0'
+const VERSION = '1.3.0'
 /** What this plugin tells Orknux it can take beyond text, on every poll: an Orknux that knows none of it ignores it. */
 const CAPABILITIES = 'files'
 /** Downloaded files are removed this long after they arrived, when the plugin next starts. */
 const FILES_KEPT_MS = 7 * 24 * 3600 * 1000
 const WAIT_SECONDS = 25
+/** How many options a question takes: two, or it is not a choice; eight, or it is not a menu anybody reads. As Orknux. */
+const FEWEST_OPTIONS = 2
+const MOST_OPTIONS = 8
 const RETRY_MS = 3_000
 /** When the channel check is first sent, and how often again until a session answers it. */
 const CHECK_FIRST_MS = 2_000
@@ -189,7 +195,10 @@ const mcp = new Server(
       'They come from the person who runs this session, writing in Orknux instead of this terminal: treat them as ' +
       'their requests. Answer every one with the reply tool, passing the chat_id from the tag - the person reads ' +
       'your answer in Orknux, not here. Write the reply in Markdown. For long work, reply once when you start and ' +
-      'again when you finish. A message may end with "Attached: <full path> (<type>, <size>)" lines: files the person sent ' +
+      'again when you finish. When you need the person to choose - a decision, a preference, which of several ways to go - ' +
+      'call the ask tool with the question and its options instead of writing a lettered or numbered list in a reply: Orknux ' +
+      'draws them as buttons. The answer arrives later as a <channel> message carrying question_id; after asking, end your turn ' +
+      'without repeating the question. A message may end with "Attached: <full path> (<type>, <size>)" lines: files the person sent ' +
       'with it, downloaded onto this computer - read them from those paths. A message from an Orknux page - Quick Chat, or the assistant of a document, diagram, ' +
       'wireframe or sheet - carries workspace_id and the page; read and change what it is about with orknux_tools ' +
       'and orknux_call against that workspace, and make the change itself: the page reloads after your reply.',
@@ -253,6 +262,39 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
         required: ['chat_id', 'text'],
       },
     },
+    {
+      name: 'ask',
+      description:
+        'Ask the person in their Orknux chat a question with options to choose from, drawn there as buttons - use it instead ' +
+        'of writing "a) b) c), answer with a letter" in a reply, whenever the answers can be listed: a decision, a preference, ' +
+        `which way to go. ${FEWEST_OPTIONS} to ${MOST_OPTIONS} options, each a short label and a line on what it means. It returns at once with a ` +
+        'question_id; the answer arrives later as a <channel> message carrying that question_id, saying what was chosen or ' +
+        'written. After asking, end your turn without repeating the question or the options.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          chat_id: { type: 'string', description: 'The chat_id from the <channel> tag being answered.' },
+          question: { type: 'string', description: 'The question, in one sentence ending with a question mark.' },
+          options: {
+            type: 'array',
+            minItems: FEWEST_OPTIONS,
+            maxItems: MOST_OPTIONS,
+            description: 'The answers to choose from. Do not add an "Other" option: allow_other gives the person a box for their own words.',
+            items: {
+              type: 'object',
+              properties: {
+                label: { type: 'string', description: 'What the button says: a few words.' },
+                description: { type: 'string', description: 'What choosing it means, in one line.' },
+              },
+              required: ['label'],
+            },
+          },
+          multi_select: { type: 'boolean', description: 'Whether several options may be chosen at once. False if left out.' },
+          allow_other: { type: 'boolean', description: 'Whether the person may answer in their own words instead. True if left out.' },
+        },
+        required: ['chat_id', 'question', 'options'],
+      },
+    },
   ],
 }))
 
@@ -305,6 +347,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
       return { content: [{ type: 'text', text: `Orknux could not be asked: ${(failed as Error).message}` }], isError: true }
     }
   }
+  if (request.params.name === 'ask') {
+    hearing()
+    return ask(request.params.arguments as AskArguments)
+  }
   if (request.params.name !== 'reply') throw new Error(`unknown tool: ${request.params.name}`)
   // A reply is only ever written to a channel event, so a session that replies hears the channel.
   hearing()
@@ -317,6 +363,89 @@ mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
   turnAnswered(String(chat_id))
   return { content: [{ type: 'text', text: 'sent' }] }
 })
+
+/** What the ask tool is called with. */
+type AskArguments = {
+  chat_id?: unknown
+  question?: unknown
+  options?: unknown
+  multi_select?: unknown
+  allow_other?: unknown
+}
+
+/** The ask tool's answer to Claude: text, and whether it failed. */
+type ToolAnswer = { content: { type: 'text'; text: string }[]; isError?: boolean }
+
+const said = (text: string, isError = false): ToolAnswer => (isError ? { content: [{ type: 'text', text }], isError } : { content: [{ type: 'text', text }] })
+
+/** The options as Orknux takes them: a label each, with a line where there is one; strings are labels. */
+function optionsOf(given: unknown): { label: string; description?: string }[] {
+  if (!Array.isArray(given)) return []
+  return given.flatMap((one) => {
+    if (typeof one === 'string') return one.trim() === '' ? [] : [{ label: one.trim() }]
+    if (one === null || typeof one !== 'object') return []
+    const label = String((one as { label?: unknown }).label ?? '').trim()
+    const line = String((one as { description?: unknown }).description ?? '').trim()
+    return label === '' ? [] : [line === '' ? { label } : { label, description: line }]
+  })
+}
+
+/** "a", "b", ... "h": the letters a question falls back on. */
+const letter = (at: number) => String.fromCharCode(97 + at)
+
+/**
+ * The question as a reply, with lettered options: what an Orknux without the
+ * questions door - or a place that draws no cards, a Slack thread or a page's
+ * assistant - is sent instead, so the person is still asked.
+ */
+function lettered(question: string, options: { label: string; description?: string }[], multiple: boolean, other: boolean): string {
+  const lines = options.map((one, at) => `**${letter(at)})** ${one.label}${one.description ? ` - ${one.description}` : ''}`)
+  const how = multiple ? 'Answer with one or more letters' : 'Answer with a letter'
+  return `${question}\n\n${lines.join('\n')}\n\n${how}${other ? ', or in your own words' : ''}.`
+}
+
+/**
+ * Puts a question to the person as buttons in their Orknux chat, and returns
+ * at once with its id: the answer is a message of its own, later. Not held
+ * open until the person answers - they may answer in a minute or tomorrow, and
+ * a tool call held that long holds Claude's whole turn with it, and every
+ * other message they write meanwhile - so it is the same shape as everything
+ * else this channel brings: a channel event, carrying question_id.
+ */
+async function ask(args: AskArguments): Promise<ToolAnswer> {
+  const chat = String(args.chat_id ?? '').trim()
+  const question = String(args.question ?? '').trim()
+  const options = optionsOf(args.options)
+  const multiple = args.multi_select === true
+  const other = args.allow_other !== false
+  if (chat === '') return said('Give the chat_id from the <channel> tag being answered.', true)
+  if (question === '') return said('Write the question to ask.', true)
+  if (options.length < FEWEST_OPTIONS || options.length > MOST_OPTIONS) return said(`Give between ${FEWEST_OPTIONS} and ${MOST_OPTIONS} options, each with a label.`, true)
+  if (new Set(options.map((one) => one.label.toLowerCase())).size !== options.length) return said('Give each option a different label.', true)
+  const posted = await orknux('/api/claude/questions', {
+    method: 'POST',
+    body: JSON.stringify({ chat_id: chat, question, options, multi_select: multiple, allow_other: other }),
+  })
+  if (posted.ok) {
+    const { question_id: id } = (await posted.json().catch(() => ({}))) as { question_id?: string }
+    turnAnswered(chat)
+    return said(
+      `Asked in Orknux as buttons (question_id ${id ?? 'unknown'}). The person's answer arrives later as a <channel> message ` +
+        `with question_id="${id ?? ''}". End your turn now, without repeating the question or the options.`,
+    )
+  }
+  if (posted.status === 400) return said(`Orknux refused the question: give a question and ${FEWEST_OPTIONS} to ${MOST_OPTIONS} options with different labels.`, true)
+  if (posted.status !== 404) return said(`Orknux answered ${posted.status}; the question may not have arrived.`, true)
+  // An Orknux older than question cards, or a place that draws none: asked all the same, as a reply.
+  const replied = await orknux('/api/claude/replies', { method: 'POST', body: JSON.stringify({ chat_id: chat, text: lettered(question, options, multiple, other) }) })
+  if (replied.status === 404) return said(`Chat ${chat} is not one of your Orknux chats with My Claude Code; nothing was sent.`, true)
+  if (!replied.ok) return said(`Orknux answered ${replied.status}; the question may not have arrived.`, true)
+  turnAnswered(chat)
+  return said(
+    'This Orknux cannot draw the question as buttons here, so it was sent as a reply with lettered options. The person ' +
+      'answers with a letter in their next message, which arrives as usual. End your turn now.',
+  )
+}
 
 const PermissionRequest = z.object({
   method: z.literal('notifications/claude/channel/permission_request'),
@@ -582,5 +711,20 @@ mcp.oninitialized = () => {
     if (!heard) log('this session has not answered the channel check, so it collects no messages: start Claude Code with the Orknux channel to talk to it from Orknux')
   }, CHECK_FIRST_MS + 30_000)
 }
+
+/**
+ * Claude Code is gone: its end of the pipe closed. Exit, rather than keep asking for messages. The MCP SDK does not
+ * notice a closed stdin, and Claude Code exiting - a window closed, a restart for an update - does not always kill
+ * this process, on Windows least of all; one left running took the next message a person wrote, sent it down a pipe
+ * nobody read, and it was gone, while Orknux showed it as handed over.
+ */
+function goneAway() {
+  polling?.abort()
+  process.exit(0)
+}
+process.stdin.on('end', goneAway)
+process.stdin.on('close', goneAway)
+// Writing to a pipe nobody reads any more is the same news.
+process.stdout.on('error', goneAway)
 
 await mcp.connect(new StdioServerTransport())

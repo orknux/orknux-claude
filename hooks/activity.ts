@@ -43,11 +43,11 @@ const SUMMARY_LENGTH = 200
 const PAIRING_CODE = /^[A-HJ-NP-Za-hj-np-z2-9]{3}-?[A-HJ-NP-Za-hj-np-z2-9]{3}$/
 /**
  * The plugin's tools that talk to the channel itself, as Claude Code names them: not news to the person, and
- * the first two are called only by the session hearing the channel. orknux_tools and orknux_call are work done
+ * reply, ask and orknux_heard are called only by the session hearing the channel. orknux_tools and orknux_call are work done
  * in Orknux, and are reported like any tool.
  */
-const OWN_TOOL = /^mcp__(?:plugin_)?[A-Za-z0-9_-]*orknux[A-Za-z0-9_-]*__(reply|orknux_heard|orknux_connect)$/
-const HEARING_TOOL = /__(reply|orknux_heard)$/
+const OWN_TOOL = /^mcp__(?:plugin_)?[A-Za-z0-9_-]*orknux[A-Za-z0-9_-]*__(reply|ask|orknux_heard|orknux_connect)$/
+const HEARING_TOOL = /__(reply|ask|orknux_heard)$/
 
 type HookInput = {
   session_id?: unknown

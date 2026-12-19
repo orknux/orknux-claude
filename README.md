@@ -81,8 +81,8 @@ the ones that answered.
 
 Approvals: answer `yes abcde` or `no abcde` in the chat, as the message there
 says, or in this terminal; whichever comes first counts. To stop being asked
-for the reply tool every time, allow `mcp__plugin_orknux_orknux__reply` in
-Claude Code's permissions.
+for the reply tool every time, allow `mcp__plugin_orknux_orknux__reply` (and
+`mcp__plugin_orknux_orknux__ask`) in Claude Code's permissions.
 
 ## Update
 
@@ -156,6 +156,20 @@ plugin keeps `turn.json` beside its `.env` from a message to its reply), so a
 session you work in without Orknux sends nothing. A hook never fails a tool
 call: it prints nothing, always exits 0, and gives Orknux a second and a half
 at most.
+
+When Claude needs you to choose - which of three ways to go, a yes or a no
+with a reason - it asks with the `ask` tool rather than writing "a) b) c),
+answer with a letter": the question and its options go to
+`/api/claude/questions`, and the chat draws them as buttons, each with a line
+on what it means, boxes to tick where several may be chosen, and a box for
+your own words. The tool returns at once; your click arrives in the session
+later as an ordinary `<channel>` message carrying `question_id`, so a question
+can wait for you as long as it needs to without holding Claude's turn open. A
+question is answered once; a second click is refused. If Claude Code is not
+connected when you answer, the answer is not sent and the question stays open
+to answer again once it is. An Orknux from before question cards (or a place
+that draws none, such as a Slack thread) answers 404, and the plugin asks in a
+reply with lettered options instead.
 
 It also brings two tools, `orknux_tools` and `orknux_call`, which reach the
 workspace's own MCP server (`/mcp/{workspace}`) with your token, through the

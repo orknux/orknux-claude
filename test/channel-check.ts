@@ -93,6 +93,14 @@ const stub = Bun.serve({
       await Bun.sleep(100)
       return new Response(null, { status: 204 })
     }
+    // The questions door: an Orknux older than it - or a place that draws no cards - answers 404, as chat "old" does here.
+    if (url.pathname === '/api/claude/questions' && req.method === 'POST') {
+      const body = (await req.json()) as any
+      posted.push({ path: url.pathname, body, auth: req.headers.get('authorization') })
+      if (body.chat_id === 'old') return new Response(null, { status: 404 })
+      if (!Array.isArray(body.options) || body.options.length < 2) return new Response(null, { status: 400 })
+      return Response.json({ question_id: '77' }, { status: 201 })
+    }
     if (req.method === 'POST') {
       posted.push({ path: url.pathname, body: await req.json(), auth: req.headers.get('authorization') })
       return new Response(null, { status: url.pathname.endsWith('replies') && posted.at(-1)!.body.chat_id === 'nope' ? 404 : 204 })
@@ -207,7 +215,10 @@ await until(() => messages().length === 5)
 check('a file whose link the server does not answer is said, not fatal', String(messages()[4]?.params?.content).includes('Not downloaded: x.bin (application/octet-stream) - Orknux answered 404'), String(messages()[4]?.params?.content))
 
 const tools = await client.listTools()
-check('it offers connecting, the workspace tools, the check and a reply tool', tools.tools.map((t) => t.name).sort().join() === 'orknux_call,orknux_connect,orknux_heard,orknux_tools,reply', tools.tools.map((t) => t.name).join())
+check('it offers connecting, the workspace tools, the check, a reply tool and an ask tool', tools.tools.map((t) => t.name).sort().join() === 'ask,orknux_call,orknux_connect,orknux_heard,orknux_tools,reply', tools.tools.map((t) => t.name).join())
+const askTool = tools.tools.find((t) => t.name === 'ask')
+check('the ask tool tells Claude to use it instead of a lettered list', String(askTool?.description ?? '').includes('instead') && String(askTool?.description ?? '').includes('answer with a letter'), askTool?.description)
+check('and the instructions say so too', (client.getInstructions() ?? '').includes('ask tool') && (client.getInstructions() ?? '').includes('question_id'))
 
 const listed = await client.callTool({ name: 'orknux_tools', arguments: { workspace_id: '7' } })
 check("orknux_tools lists the workspace's own tools, from its MCP server", JSON.stringify(listed.content).includes('orknux_diagram') && !listed.isError, JSON.stringify(listed.content))
@@ -220,6 +231,29 @@ const reply = posted.find((p) => p.path === '/api/claude/replies')
 check('the reply tool posts to Orknux, signed with the token', reply?.body?.chat_id === '42' && reply?.body?.text === 'Here they are.' && reply?.auth === `Bearer ${TOKEN}`)
 check('and tells Claude it was sent', JSON.stringify(replied.content).includes('sent') && !replied.isError)
 check('and the chat no longer waits on this session, so the hook stops reporting to it', !existsSync(turnFile))
+// A question with options: posted to the questions door, and the tool returns at once with its id.
+commands.push({ id: 'q0', action: 'message', arguments: { chat_id: '42', text: 'set it up' } })
+await until(() => existsSync(turnFile))
+const options = [{ label: 'Postgres', description: 'What production runs' }, { label: 'SQLite' }]
+const askedQ = await client.callTool({ name: 'ask', arguments: { chat_id: '42', question: 'Which database?', options } })
+const question = posted.find((p) => p.path === '/api/claude/questions')
+check('the ask tool posts the question and its options to Orknux, signed with the token', question?.body?.chat_id === '42' && question?.body?.question === 'Which database?' && JSON.stringify(question?.body?.options) === JSON.stringify(options) && question?.body?.multi_select === false && question?.body?.allow_other === true && question?.auth === `Bearer ${TOKEN}`, JSON.stringify(question?.body))
+check('and returns at once with the question id, telling Claude the answer comes later', !askedQ.isError && JSON.stringify(askedQ.content).includes('question_id 77') && JSON.stringify(askedQ.content).includes('End your turn'), JSON.stringify(askedQ.content))
+check('and the chat no longer waits on this session', !existsSync(turnFile))
+const repliesBefore = posted.filter((p) => p.path === '/api/claude/replies').length
+const tooFew = await client.callTool({ name: 'ask', arguments: { chat_id: '42', question: 'Go?', options: [{ label: 'Yes' }] } })
+check('a question with one option is refused in words, and nothing is posted', !!tooFew.isError && posted.filter((p) => p.path === '/api/claude/questions').length === 1, JSON.stringify(tooFew.content))
+// An Orknux without the door: the same question goes as a reply, lettered.
+const fellBack = await client.callTool({ name: 'ask', arguments: { chat_id: 'old', question: 'Which database?', options, multi_select: true } })
+const letteredReply = posted.filter((p) => p.path === '/api/claude/replies').slice(repliesBefore)[0]
+check('an Orknux without question cards is asked in a reply, with lettered options', letteredReply?.body?.chat_id === 'old' && letteredReply?.body?.text === 'Which database?\n\n**a)** Postgres - What production runs\n**b)** SQLite\n\nAnswer with one or more letters, or in your own words.', JSON.stringify(letteredReply?.body))
+check('and Claude is told the answer comes as a letter', !fellBack.isError && JSON.stringify(fellBack.content).includes('lettered'), JSON.stringify(fellBack.content))
+// The answer, as Orknux sends it: an ordinary message carrying the question's id.
+commands.push({ id: 'q1', action: 'message', arguments: { chat_id: '42', question_id: '77', text: 'Answer to your question "Which database?" (question_id 77): "SQLite"' } })
+await until(() => messages().some((n) => n.params?.meta?.question_id === '77'))
+const answerEvent = messages().find((n) => n.params?.meta?.question_id === '77')
+check('the answer reaches Claude as a channel event naming the question', answerEvent?.params?.meta?.chat_id === '42' && String(answerEvent?.params?.content).includes('"SQLite"'), JSON.stringify(answerEvent?.params))
+
 const refused = await client.callTool({ name: 'reply', arguments: { chat_id: 'nope', text: 'x' } })
 check('a chat that is not the person\'s is said to Claude as not sent', !!refused.isError, JSON.stringify(refused.content))
 
@@ -235,7 +269,7 @@ commands.push({ id: '2', action: 'permission', arguments: { request_id: 'ABCDE',
 await until(() => notifications.some((n) => n.method === 'notifications/claude/channel/permission'))
 const verdict = notifications.find((n) => n.method === 'notifications/claude/channel/permission')
 check('the answer from Orknux goes back to Claude Code as a verdict', verdict?.params?.request_id === 'abcde' && verdict?.params?.behavior === 'allow', JSON.stringify(verdict))
-check('and never as a message to Claude', notifications.filter((n) => n.method === 'notifications/claude/channel' && !isCheck(n)).length === 5)
+check('and never as a message to Claude', notifications.filter((n) => n.method === 'notifications/claude/channel' && !isCheck(n)).length === 7)
 
 // A pairing link pasted into the session: the running channel moves to it, with no restart.
 const BASE = `http://127.0.0.1:${stub.port}`

@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.3.0
+
+### Added
+
+- An `ask` tool: Claude puts a question to the person with options to choose
+  from - each a label and a line on what it means, several to tick where
+  `multi_select` says so, and a box for their own words unless `allow_other`
+  is false - and the Orknux chat draws it as buttons, the card an Orknux
+  agent's question is. It posts to `/api/claude/questions` and returns at
+  once with a `question_id`; the answer arrives later as an ordinary
+  `<channel>` message carrying that `question_id`. The tool description and
+  the channel's instructions tell Claude to use it instead of writing a
+  lettered list in a reply. It does not wait for the answer, on purpose: a
+  person may answer in a minute or tomorrow, and a tool call held open that
+  long would hold Claude's whole turn - and every other message the person
+  wrote meanwhile - with it.
+
+### Changed
+
+- An Orknux older than question cards, or a place that draws none (a Slack
+  thread, a page's assistant), answers the new door 404; the tool then sends
+  the question as a reply with lettered options, so the person is still asked.
+- The activity hook treats `ask` as one of the plugin's own tools, as it does
+  `reply`: not reported to the chat, and a sign the session hears the channel.
+
+### Fixed
+
+- The plugin exits when Claude Code goes - its stdin closing, or its stdout
+  refusing a write. It used to keep running wherever Claude Code exiting did
+  not kill it (a window closed, a restart for an update, Windows above all),
+  still asking for messages: the next one the person wrote was taken by it,
+  sent down a pipe nobody read and lost, while the chat showed it as handed
+  over. It then died on that write, which is why it fixed itself after one
+  lost message.
+
 ## 1.2.0
 
 ### Added
