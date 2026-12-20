@@ -107,6 +107,15 @@ takes your messages first. If you set one up that way, remove it:
 claude mcp remove <its name> -s user
 ```
 
+## Channels
+
+The Orknux channels the person is in reach the session too, as they happen. A message that names them
+(`@name`, `@all`, `@online`) arrives at once, the rest of what was said there in one event after a short
+while, each line with who said it - as `<channel from="channel" chat_id="channel-<id>" ...>`. Claude answers
+with the `reply` tool and that `chat_id`, and it is said in the channel as "<person>'s Claude Code". The
+plugin asks for them with `capabilities=files,channels`; Orknux remembers what it handed over, so nothing
+arrives twice and what was said while the session was away comes when it is back.
+
 ## When Orknux says Claude Code isn't connected
 
 - `/mcp` in the session should list **plugin:orknux:orknux**. If it does not,
