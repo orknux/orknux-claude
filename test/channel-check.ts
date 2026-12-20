@@ -230,6 +230,35 @@ commands.push({ id: 'f4', action: 'message', arguments: { chat_id: '42', text: '
 await until(() => messages().length === 5)
 check('a file whose link the server does not answer is said, not fatal', String(messages()[4]?.params?.content).includes('Not downloaded: x.bin (application/octet-stream) - Orknux answered 404'), String(messages()[4]?.params?.content))
 
+// A channel the person is in, pushed by Orknux: a delivery that names them, then one that is only what was said.
+check('it tells Orknux it takes channels, on every poll', pollUrls.length > 0 && pollUrls.every((q) => new URLSearchParams(q).get('capabilities')?.split(',').includes('channels')), pollUrls.slice(-1).join())
+const beforeChannel = messages().length
+commands.push({
+  id: 'c1',
+  action: 'channel',
+  arguments: {
+    chat_id: 'channel-9', chat_title: 'Agents', workspace_id: '7', from: 'channel', channel_id: '9', mention: 'true', count: '1', last: '4',
+    text: 'Alice Admin: @Bob Builder the build is red',
+  },
+})
+await until(() => messages().length === beforeChannel + 1)
+const channelEvent = messages()[beforeChannel]
+check('a channel message that names the person reaches the session as a channel event with who said it', String(channelEvent?.params?.content).includes('You were mentioned in the Orknux channel "Agents"') && String(channelEvent?.params?.content).includes('Alice Admin: @Bob Builder the build is red'), JSON.stringify(channelEvent?.params))
+check('and says which channel, to reply to it', channelEvent?.params?.meta?.chat_id === 'channel-9' && channelEvent?.params?.meta?.from === 'channel' && channelEvent?.params?.meta?.mention === 'true' && channelEvent?.params?.meta?.chat_title === 'Agents', JSON.stringify(channelEvent?.params?.meta))
+check('and is not a chat the activity hook reports to', (() => { try { return !existsSync(turnFile) || JSON.parse(readFileSync(turnFile, 'utf8')).chat_id !== 'channel-9' } catch { return true } })())
+commands.push({
+  id: 'c2',
+  action: 'channel',
+  arguments: { chat_id: 'channel-9', chat_title: 'Agents', from: 'channel', mention: 'false', count: '2', last: '6', text: 'Alice Admin: one\n\nCarol: two' },
+})
+await until(() => messages().length === beforeChannel + 2)
+const batch = messages()[beforeChannel + 1]
+check('what was only said there arrives as one event, the lines of it together', String(batch?.params?.content).startsWith('New in the Orknux channel "Agents":') && String(batch?.params?.content).includes('Alice Admin: one\n\nCarol: two') && batch?.params?.meta?.mention === 'false', JSON.stringify(batch?.params))
+const channelReply = await client.callTool({ name: 'reply', arguments: { chat_id: 'channel-9', text: 'Looking at it.' } })
+const channelPost = posted.filter((p) => p.path === '/api/claude/replies').at(-1)
+check('Claude answers in the channel with the reply tool, to the same chat_id, signed with the token', !channelReply.isError && channelPost?.body?.chat_id === 'channel-9' && channelPost?.body?.text === 'Looking at it.' && channelPost?.auth === `Bearer ${TOKEN}`, JSON.stringify(channelPost))
+check('the instructions tell Claude what a channel event is, and that it need not answer every line', (client.getInstructions() ?? '').includes('channel-...') && (client.getInstructions() ?? '').includes('Do not answer every line'))
+
 const tools = await client.listTools()
 check('it offers connecting, the workspace tools, the check, a reply tool, an ask tool and the history', tools.tools.map((t) => t.name).sort().join() === 'ask,history,orknux_call,orknux_connect,orknux_heard,orknux_tools,reply', tools.tools.map((t) => t.name).join())
 
@@ -244,7 +273,7 @@ check('orknux_call calls one of them as the person', JSON.stringify(called.conte
 const nowhere = await client.callTool({ name: 'orknux_tools', arguments: { workspace_id: 'x' } })
 check('a workspace that is not a number is refused in words', !!nowhere.isError)
 const replied = await client.callTool({ name: 'reply', arguments: { chat_id: '42', text: 'Here they are.' } })
-const reply = posted.find((p) => p.path === '/api/claude/replies')
+const reply = posted.find((p) => p.path === '/api/claude/replies' && p.body?.chat_id === '42')
 check('the reply tool posts to Orknux, signed with the token', reply?.body?.chat_id === '42' && reply?.body?.text === 'Here they are.' && reply?.auth === `Bearer ${TOKEN}`)
 check('and tells Claude it was sent', JSON.stringify(replied.content).includes('sent') && !replied.isError)
 check('and the chat no longer waits on this session, so the hook stops reporting to it', !existsSync(turnFile))
@@ -318,7 +347,7 @@ commands.push({ id: '2', action: 'permission', arguments: { request_id: 'ABCDE',
 await until(() => notifications.some((n) => n.method === 'notifications/claude/channel/permission'))
 const verdict = notifications.find((n) => n.method === 'notifications/claude/channel/permission')
 check('the answer from Orknux goes back to Claude Code as a verdict', verdict?.params?.request_id === 'abcde' && verdict?.params?.behavior === 'allow', JSON.stringify(verdict))
-check('and never as a message to Claude', notifications.filter((n) => n.method === 'notifications/claude/channel' && !isCheck(n)).length === 11)
+check('and never as a message to Claude', notifications.filter((n) => n.method === 'notifications/claude/channel' && !isCheck(n)).length === 13)
 
 // A pairing link pasted into the session: the running channel moves to it, with no restart.
 const BASE = `http://127.0.0.1:${stub.port}`

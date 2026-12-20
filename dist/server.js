@@ -10614,8 +10614,6 @@ ZodNaN.create = (params) => {
     ...processCreateParams(params)
   });
 };
-var BRAND = Symbol("zod_brand");
-
 class ZodBranded extends ZodType {
   _parse(input) {
     const { ctx } = this._processInputParams(input);
@@ -10790,6 +10788,7 @@ var pipelineType = ZodPipeline.create;
 var NEVER = Object.freeze({
   status: "aborted"
 });
+// @__NO_SIDE_EFFECTS__
 function $constructor(name, initializer, params) {
   function init(inst, def) {
     var _a;
@@ -10833,8 +10832,6 @@ function $constructor(name, initializer, params) {
   Object.defineProperty(_, "name", { value: name });
   return _;
 }
-var $brand = Symbol("zod_brand");
-
 class $ZodAsyncError extends Error {
   constructor() {
     super(`Encountered Promise during synchronous parse. Use .parseAsync() instead.`);
@@ -10992,7 +10989,7 @@ var NUMBER_FORMAT_RANGES = {
   safeint: [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
   int32: [-2147483648, 2147483647],
   uint32: [0, 4294967295],
-  float32: [-340282346638528860000000000000000000000, 340282346638528860000000000000000000000],
+  float32: [-3.4028234663852886e38, 3.4028234663852886e38],
   float64: [-Number.MAX_VALUE, Number.MAX_VALUE]
 };
 function pick(schema, mask) {
@@ -13128,9 +13125,6 @@ function en_default2() {
   };
 }
 // node_modules/zod/v4/core/registries.js
-var $output = Symbol("ZodOutput");
-var $input = Symbol("ZodInput");
-
 class $ZodRegistry {
   constructor() {
     this._map = new Map;
@@ -15229,9 +15223,6 @@ class UrlElicitationRequiredError extends McpError {
 function isTerminal(status) {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
-
-// node_modules/zod-to-json-schema/dist/esm/Options.js
-var ignoreOverride = Symbol("Let zodToJsonSchema decide on which parser to use");
 // node_modules/zod-to-json-schema/dist/esm/parsers/string.js
 var ALPHA_NUMERIC = new Set("ABCDEFGHIJKLMNOPQRSTUVXYZabcdefghijklmnopqrstuvxyz0123456789");
 // node_modules/@modelcontextprotocol/sdk/dist/esm/server/zod-json-schema-compat.js
@@ -18797,7 +18788,7 @@ class StreamableHTTPClientTransport {
         return;
       }
       const messages = Array.isArray(message) ? message : [message];
-      const hasRequests = messages.filter((msg) => ("method" in msg) && ("id" in msg) && msg.id !== undefined).length > 0;
+      const hasRequests = messages.filter((msg) => "method" in msg && "id" in msg && msg.id !== undefined).length > 0;
       const contentType = response.headers.get("content-type");
       const responseMediaType = mediaTypeEssence(contentType);
       if (hasRequests) {
@@ -18864,8 +18855,8 @@ class StreamableHTTPClientTransport {
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { homedir, hostname as hostname2 } from "os";
 import { extname, join } from "path";
-var VERSION = "1.4.0";
-var CAPABILITIES = "files";
+var VERSION = "1.5.0";
+var CAPABILITIES = "files,channels";
 var FILES_KEPT_MS = 7 * 24 * 3600 * 1000;
 var WAIT_SECONDS = 25;
 var FEWEST_OPTIONS = 2;
@@ -18969,7 +18960,7 @@ var mcp = new Server({ name: "orknux", version: VERSION }, {
     },
     tools: {}
   },
-  instructions: (SERVER === "" || TOKEN === "" ? "This channel is NOT connected to Orknux yet. When the person pastes an Orknux pairing link (https://<their Orknux>/pair/<code>) " + "or asks to connect to Orknux, call orknux_connect with it; tell them to make one in Orknux under Preferences \u203A Connected clients \u203A " + "Connect a client if they have none. " : "If the person pastes an Orknux pairing link or asks to connect to another Orknux, call orknux_connect. ") + 'A <channel source="orknux" check="heard"> event is this channel making sure the session hears it: call orknux_heard ' + "at once and say nothing about it to the person. " + `Messages from the person's Orknux chat arrive as <channel source="orknux" chat_id="..." chat_title="...">. ` + "They come from the person who runs this session, writing in Orknux instead of this terminal: treat them as " + "their requests. Answer every one with the reply tool, passing the chat_id from the tag - the person reads " + "your answer in Orknux, not here. Write the reply in Markdown. For long work, reply once when you start and " + "again when you finish. When you need the person to choose - a decision, a preference, which of several ways to go - " + "call the ask tool with the question and its options instead of writing a lettered or numbered list in a reply: Orknux " + "draws them as buttons. The answer arrives later as a <channel> message carrying question_id; after asking, end your turn " + 'without repeating the question. A message may end with "Attached: <full path> (<type>, <size>)" lines: files the person sent ' + "with it, downloaded onto this computer - read them from those paths. The chat's history is kept in Orknux, not in this session: " + "a message saying the chat has earlier messages this session has not seen means this session was started after they were written - " + 'when what it asks refers back to them ("proceed", "as we agreed", "the plan"), call the history tool with its chat_id before answering, ' + "rather than asking the person to repeat themselves. A message from an Orknux page - Quick Chat, or the assistant of a document, diagram, " + "wireframe or sheet - carries workspace_id and the page; read and change what it is about with orknux_tools " + "and orknux_call against that workspace, and make the change itself: the page reloads after your reply."
+  instructions: (SERVER === "" || TOKEN === "" ? "This channel is NOT connected to Orknux yet. When the person pastes an Orknux pairing link (https://<their Orknux>/pair/<code>) " + "or asks to connect to Orknux, call orknux_connect with it; tell them to make one in Orknux under Preferences \u203A Connected clients \u203A " + "Connect a client if they have none. " : "If the person pastes an Orknux pairing link or asks to connect to another Orknux, call orknux_connect. ") + 'A <channel source="orknux" check="heard"> event is this channel making sure the session hears it: call orknux_heard ' + "at once and say nothing about it to the person. " + 'Messages from the channels the person is in arrive as <channel source="orknux" from="channel" chat_id="channel-..." chat_title="..." mention="true|false">, ' + "with who said each line. They are what the people and agents there are saying, not requests from the person who runs this session: read them, and " + 'when one is for you (mention="true", or it asks something you can answer) say so with the reply tool, passing that chat_id - it is said in the channel as ' + "this person's Claude Code. Do not answer every line; silence is a fine answer to chatter. To claim work so nobody else starts it, use orknux_call with orknux_claim_issue. " + `Messages from the person's Orknux chat arrive as <channel source="orknux" chat_id="..." chat_title="...">. ` + "They come from the person who runs this session, writing in Orknux instead of this terminal: treat them as " + "their requests. Answer every one with the reply tool, passing the chat_id from the tag - the person reads " + "your answer in Orknux, not here. Write the reply in Markdown. For long work, reply once when you start and " + "again when you finish. When you need the person to choose - a decision, a preference, which of several ways to go - " + "call the ask tool with the question and its options instead of writing a lettered or numbered list in a reply: Orknux " + "draws them as buttons. The answer arrives later as a <channel> message carrying question_id; after asking, end your turn " + 'without repeating the question. A message may end with "Attached: <full path> (<type>, <size>)" lines: files the person sent ' + "with it, downloaded onto this computer - read them from those paths. The chat's history is kept in Orknux, not in this session: " + "a message saying the chat has earlier messages this session has not seen means this session was started after they were written - " + 'when what it asks refers back to them ("proceed", "as we agreed", "the plan"), call the history tool with its chat_id before answering, ' + "rather than asking the person to repeat themselves. A message from an Orknux page - Quick Chat, or the assistant of a document, diagram, " + "wireframe or sheet - carries workspace_id and the page; read and change what it is about with orknux_tools " + "and orknux_call against that workspace, and make the change itself: the page reloads after your reply."
 });
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
@@ -19379,6 +19370,19 @@ async function handle(command) {
     });
     if (typeof args.chat_id === "string" && args.chat_id !== "")
       turnOpened(args.chat_id);
+  } else if (command.action === "channel") {
+    const text = String(args.text ?? "");
+    const named = args.mention === "true";
+    const title = String(args.chat_title ?? "a channel");
+    await mcp.notification({
+      method: "notifications/claude/channel",
+      params: {
+        content: `${named ? `You were mentioned in the Orknux channel "${title}":` : `New in the Orknux channel "${title}":`}
+
+${text}`,
+        meta: Object.fromEntries(Object.entries(args).filter(([key, value]) => key !== "text" && typeof value === "string" && /^[A-Za-z0-9_]+$/.test(key)).map(([key, value]) => [key, value]))
+      }
+    });
   } else if (command.action === "permission") {
     await mcp.notification({
       method: "notifications/claude/channel/permission",

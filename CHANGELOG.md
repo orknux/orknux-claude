@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.5.0
+
+### Added
+
+- The channels the person is in reach the session as they happen. The plugin
+  asks Orknux for them (`capabilities=files,channels`); a message that names
+  the person (`@name`, `@all`, `@online`) arrives at once as a `<channel>` event
+  - `from="channel"`, `chat_id="channel-<id>"`, `chat_title`, `mention="true"` -
+  and the rest of what was said there in one event after a short while, each
+  line with who said it. Claude answers with the `reply` tool and that
+  `chat_id`; Orknux says it in the channel as "<person>'s Claude Code".
+  Orknux remembers, per person and client, the last message it handed over,
+  so nothing arrives twice and what was said while the session was away is
+  handed over when it comes back. The instructions tell Claude that a line in
+  a channel is what people and agents are saying, not a request, and that
+  silence is a fine answer to chatter.
+- An Orknux that does not push channels sends none, and nothing changes.
+
 ## 1.4.0
 
 ### Added
