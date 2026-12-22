@@ -43,7 +43,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync,
 import { homedir, hostname } from 'os'
 import { extname, join } from 'path'
 
-const VERSION = '1.4.0'
+const VERSION = '1.4.1'
 /** What this plugin tells Orknux it can take beyond text, on every poll: an Orknux that knows none of it ignores it. */
 const CAPABILITIES = 'files'
 /** Downloaded files are removed this long after they arrived, when the plugin next starts. */

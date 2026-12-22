@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.1
+
+### Fixed
+
+- Security: zod, which checks the messages the plugin receives, is updated
+  from 3.25 to 4.6. Version 3 could be made to use too much memory while
+  checking oversized data. No change to how the plugin behaves.
+
 ## 1.4.0
 
 ### Added
