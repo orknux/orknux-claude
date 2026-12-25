@@ -1,6 +1,6 @@
 {
   "name": "claude-channel-orknux",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "license": "Apache-2.0",
   "type": "module",
   "bin": "./server.ts",
@@ -11,6 +11,6 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.17.0",
-    "zod": "^3.25.0"
+    "zod": "^4.6.6"
   }
 }
